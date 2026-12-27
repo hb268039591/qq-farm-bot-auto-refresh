@@ -1,12 +1,16 @@
 import { WxLoginService } from '../services/wx-login/service';
 export {};
 const { createScheduler } = require('../services/scheduler');
+const { sanitizeWxCredentialError } = require('../services/wx-login/credential-errors');
 const TARGET_APP_ID = 'wx5306c5978fdb76e4';
 
 /** Credential renewal lives in the manager process, never in game workers. */
 function createAutoCodeRefreshService(deps: any) {
     const { store, log, addAccountLog, resolveWorkerControls } = deps;
     const wxLogin = deps.wxLogin || new WxLoginService();
+    const credentialStore = deps.credentialStore;
+    const wxRecovery = deps.wxRecovery;
+    const credential = (id: string) => credentialStore?.get(id) || null;
     const scheduler = deps.scheduler || createScheduler('auto_code_refresh');
     const active = new Map<string, object>();
     const operations = new Map<string, Promise<any>>();
@@ -14,12 +18,14 @@ function createAutoCodeRefreshService(deps: any) {
     const pendingRelogins = new Set<string>();
     const recoveries = new Map<string, { day: string; attempts: number; failures: number }>();
     const find = (id: string) => (store.getAccounts().accounts || []).find((a: any) => String(a.id) === id);
-    const supported = (a: any) => a && a.platform === 'wx' && a.wxid && a.loginBuffer;
+    const supported = (a: any) => a && a.platform === 'wx'
+        && (credential(String(a.id))?.loginBuffer || (a.wxid && a.loginBuffer));
     const config = (id: string) => store.getConfigSnapshot(id).autoCodeRefresh || { enabled: true, intervalMinutes: 60 };
     const valid = (id: string, generation: object) => active.get(id) === generation && !!find(id);
     const fingerprint = (a: any) => JSON.stringify([a.platform, a.wxid, a.loginBuffer, a.refreshtoken, a.accesstoken]);
 
     function report(id: string, event: string, message: string, extra = {}): void {
+        message = sanitizeWxCredentialError(message);
         const a = find(id);
         if (!a) return;
         addAccountLog(event, message, id, a.name, extra);
@@ -81,6 +87,13 @@ function createAutoCodeRefreshService(deps: any) {
     }
 
     async function issue(id: string, generation: object): Promise<any> {
+        if (credential(id) && wxRecovery) {
+            const refreshed = await wxRecovery.refreshCodeForStartup(id);
+            if (!valid(id, generation)) throw new Error('账号已停止或凭证已更新，本次换码已取消');
+            if (!refreshed) throw new Error(credentialStore.isBlocked(id)
+                ? '微信凭证已失效，请重新扫码' : '多渠道微信换码失败，请查看账号日志');
+            return refreshed;
+        }
         const account = await renew(id, generation);
         const before = fingerprint(account);
         const code = await wxLogin.issueCode({ loginBuffer: account.loginBuffer }, TARGET_APP_ID);
@@ -106,7 +119,10 @@ function createAutoCodeRefreshService(deps: any) {
         scheduler.clear(`keepalive_${id}`);
         const a = find(id);
         if (!active.has(id) || !supported(a)) return;
-        if (a.refreshtoken) {
+        const currentCredential = credential(id);
+        if (currentCredential && wxRecovery) {
+            wxRecovery.onManualStart(id);
+        } else if (a.refreshtoken) {
             scheduler.setIntervalTask(`keepalive_${id}`, 30 * 60_000, async () => {
                 const generation = active.get(id)!;
                 try {
@@ -118,7 +134,8 @@ function createAutoCodeRefreshService(deps: any) {
             }, { preventOverlap: true });
         }
         const cfg = config(id);
-        if (cfg.enabled) scheduler.setIntervalTask(`refresh_${id}`, cfg.intervalMinutes * 60_000,
+        // 应用宝2采用上游只滚 token 的预检，在线时不主动申请一次性 Code。
+        if (cfg.enabled && currentCredential?.provider !== 'appstore2') scheduler.setIntervalTask(`refresh_${id}`, cfg.intervalMinutes * 60_000,
             () => refreshAccountCode(id, 'timer'), { preventOverlap: true });
     }
 
@@ -168,6 +185,7 @@ function createAutoCodeRefreshService(deps: any) {
     function scheduleRelogin(accountId: string, reason = 'offline'): boolean {
         const id = String(accountId);
         if (!active.has(id) || !supported(find(id)) || !config(id).enabled) return false;
+        if (credentialStore?.isBlocked(id)) return false;
         if (pendingRelogins.has(id)) return true;
         if (blocked(id)) {
             report(id, 'auto_relogin_blocked', '自动重登已暂停，请检查网络或重新扫码');
@@ -240,6 +258,7 @@ function createAutoCodeRefreshService(deps: any) {
     function stopAccount(accountId: string): void {
         const id = String(accountId);
         active.delete(id);
+        wxRecovery?.onManualStop(id);
         pendingRelogins.delete(id);
         for (const prefix of ['refresh', 'keepalive', 'relogin']) scheduler.clear(`${prefix}_${id}`);
     }
@@ -253,12 +272,29 @@ function createAutoCodeRefreshService(deps: any) {
             scheduleRelogin(id, 'settings_enabled');
         }
     }
-    function stopAll(): void { active.clear(); pendingRelogins.clear(); scheduler.clearAll(); }
+    function stopAll(): void {
+        for (const id of active.keys()) wxRecovery?.onManualStop(id);
+        active.clear(); pendingRelogins.clear(); scheduler.clearAll();
+        wxRecovery?.shutdown();
+    }
+    function onCredentialBound(accountId: string): void {
+        const id = String(accountId);
+        wxRecovery?.bindCredential(id);
+        recoveries.delete(id);
+        scheduler.clear(`relogin_${id}`);
+        pendingRelogins.delete(id);
+        if (active.has(id)) {
+            active.set(id, {});
+            schedule(id);
+        } else {
+            wxRecovery?.onManualStop(id);
+        }
+    }
     function adoptAccount(account: any): void {
         const id = String(account.id);
         active.set(id, {});
         schedule(id);
     }
-    return { startAccount, restartAccount, stopAccount, rescheduleAccount, scheduleRelogin, refreshAccountCode, stopAll, adoptAccount };
+    return { startAccount, restartAccount, stopAccount, rescheduleAccount, scheduleRelogin, refreshAccountCode, stopAll, adoptAccount, onCredentialBound };
 }
 module.exports = { createAutoCodeRefreshService };

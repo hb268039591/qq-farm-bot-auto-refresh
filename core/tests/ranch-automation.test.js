@@ -1,14 +1,20 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { RANCH_AUTOMATION_DEFAULTS, RANCH_FEED_STAGES, RANCH_NEAR_HARVEST_MS, RANCH_SWITCH_KEYS, RANCH_ANIMAL_OPTIONS, normalizeRanchSetting } = require('../dist/config/ranch-automation');
+const { RANCH_AUTOMATION_DEFAULTS, RANCH_FEED_STAGES, RANCH_FRIEND_ACTION_KEYS, RANCH_NEAR_HARVEST_MS, RANCH_SWITCH_KEYS, RANCH_ANIMAL_OPTIONS, RANCH_STRATEGIES, RANCH_FALLBACK_STRATEGIES, normalizeRanchSetting } = require('../dist/config/ranch-automation');
 
 // 桩件只覆盖 automation 模块在 require 期绑定的依赖，全部使用固定数据，不连服务端。
-function loadAutomation({ automation = {}, unlocked = true, taskState = { doneToday: true, nextCheckAt: 0 }, shareState = { doneToday: true, nextCheckAt: 0 }, goods = {}, raw = { cells: { facilities: [] } }, prepareAction = async () => ({ skipped: true }), operate = async () => ({ status: 'skipped' }), stateDeps = {}, friendDeps = {}, cubs = null, logs = [] } = {}) {
+function loadAutomation({ automation = {}, unlocked = true, taskState = { doneToday: true, nextCheckAt: 0 }, shareState = { doneToday: true, nextCheckAt: 0 }, goods = {}, raw = { cells: { facilities: [] } }, prepareAction = async () => ({ skipped: true }), operate = async () => ({ status: 'skipped' }), stateDeps = {}, friendDeps = {}, cubs = null, giantBook = async () => [], logs = [] } = {}) {
     const mock = (name, exports) => {
         const id = require.resolve(`../dist/${name}`);
         require.cache[id] = { id, filename: id, loaded: true, exports };
     };
+    // 测试夹具只声明关心的字段；补齐总开关默认值（原地写入，保证用例后续修改同一对象能生效），
+    // 真正的门控用例再显式传 false。
+    if (typeof automation.ranch_enabled !== 'boolean') automation.ranch_enabled = true;
+    if (typeof automation.ranch_own_enabled !== 'boolean') automation.ranch_own_enabled = true;
+    if (typeof automation.ranch_friend_enabled !== 'boolean') automation.ranch_friend_enabled = false;
+    if (typeof automation.ranch_reward_enabled !== 'boolean') automation.ranch_reward_enabled = true;
     mock('config/gameConfig', { getShopGoodsById: id => goods[id] });
     // automation 在 require 期就解构了这两个函数，所以这里必须让它按需读取，测试才能注入名单。
     // 牧场黑名单已与农场好友黑名单拆分（上游 PR#163），桩件必须用 getRanchFriendBlacklist，
@@ -40,6 +46,8 @@ function loadAutomation({ automation = {}, unlocked = true, taskState = { doneTo
     });
     mock('services/ranch/model', { cubMap: cubs ? new Map(cubs) : new Map(), quantity: v => Number(v) });
     mock('services/ranch/actions', { prepareAction, operate });
+    // 自动点亮巨大图鉴只在明确进入该策略时读取；其它策略用例保持空实现。
+    mock('services/ranch/book', { getGiantBookEntries: giantBook });
     mock('services/ranch/daily', { getTaskRoutineState: () => taskState, getShareRoutineState: () => shareState, getBenefitRoutineState: () => ({ doneToday: true, nextCheckAt: 0 }), claimTasks: async () => {}, claimShare: async () => {}, claimBenefit: async () => {}, markTasksChanged: () => {} });
     mock('services/ranch/operation-state', { forCurrentAccount: () => ({ reserved: () => 0 }) });
     mock('services/ranch/context', { getAmbientSendContext: () => null, runWithSendContext: (_ctx, run) => run() });
@@ -80,11 +88,11 @@ function loadAutomation({ automation = {}, unlocked = true, taskState = { doneTo
                     errorMessage: reject.errorMessage ?? reject.message ?? '不是好友',
                 });
             }
-            return friendDeps.visit?.(progress) ?? { times: {}, results: [], yielded: false };
+            return friendDeps.visit?.(progress, gid) ?? { times: {}, results: [], yielded: false };
         },
     });
     mock('utils/utils', {
-        getServerTimeSec: () => 1_800_000_000,
+        getServerTimeSec: () => friendDeps.nowSec?.() ?? 1_800_000_000,
         log: (tag, message) => logs.push({ tag, message }),
         // 状态刷新之间的随机间隔在测试里直接跳过，避免用例变慢。
         randomDelay: async () => {},
@@ -95,15 +103,17 @@ function loadAutomation({ automation = {}, unlocked = true, taskState = { doneTo
 }
 
 test('牧场自动化默认只开领取类动作，会改状态的动作全部关闭', () => {
-    const actions = ['ranch_buy', 'ranch_upgrade', 'ranch_grass_buy', 'ranch_sell', 'ranch_fill_cans', 'ranch_feed_normal', 'ranch_feed_organic', 'ranch_harvest', 'ranch_produce', 'ranch_clean', 'ranch_grass', 'ranch_market_organic', 'ranch_market_organic_poop', 'ranch_market_organic_pinecone', 'ranch_friend_steal', 'ranch_friend_produce', 'ranch_friend_clean', 'ranch_friend_mosquito'];
+    const actions = ['ranch_buy', 'ranch_upgrade', 'ranch_grass_buy', 'ranch_sell', 'ranch_fill_cans', 'ranch_feed_normal', 'ranch_feed_organic', 'ranch_harvest', 'ranch_produce', 'ranch_clean', 'ranch_grass', 'ranch_market_organic', 'ranch_market_organic_poop', 'ranch_market_organic_pinecone', 'ranch_lab_auto', 'ranch_decor_place', 'ranch_friend_steal', 'ranch_friend_produce', 'ranch_friend_clean', 'ranch_friend_mosquito'];
     assert.deepEqual(actions.filter(key => RANCH_AUTOMATION_DEFAULTS[key] !== false), []);
     assert.deepEqual(actions.filter(key => !RANCH_SWITCH_KEYS.includes(key)), [], '每个自动动作都必须有对应开关');
     // 领取类动作只是把已达标奖励收下，不改账号其它状态，保持默认开启。
     assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_task, true);
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_decor_gift, true);
     assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_share, true);
     assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_illustrated, true, '补领图鉴奖励属于领取类，默认开启');
     // 上游把动作默认值全改成 true，本项目坚持保守默认，不受其影响。
     assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_grass_threshold_percent, 20, '牧草补满阈值默认 20%');
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_giant_book_fallback, 'level');
 });
 
 test('罐头使用时机：两种罐头各一套开关，四种取值都写入配置', () => {
@@ -126,7 +136,12 @@ test('罐头使用时机：两种罐头各一套开关，四种取值都写入�
 
 test('牧场设置只接受已登记开关与范围内的取值', () => {
     assert.throws(() => normalizeRanchSetting('ranch_strategy', 'random'), /养殖策略/);
-    assert.equal(normalizeRanchSetting('ranch_bag_fallback', 'preferred'), 'preferred');
+    for (const strategy of RANCH_STRATEGIES) assert.equal(normalizeRanchSetting('ranch_strategy', strategy), strategy);
+    for (const fallback of RANCH_FALLBACK_STRATEGIES) {
+        assert.equal(normalizeRanchSetting('ranch_bag_fallback', fallback), fallback);
+        assert.equal(normalizeRanchSetting('ranch_giant_book_fallback', fallback), fallback);
+    }
+    assert.throws(() => normalizeRanchSetting('ranch_giant_book_fallback', 'bag_priority'), /养殖策略/);
     for (const value of [0, 1.5, 61, 'x']) assert.throws(() => normalizeRanchSetting('ranch_check_minutes', value), /巡查间隔/);
     assert.equal(normalizeRanchSetting('ranch_check_minutes', 7), 7);
     // 牧草补满阈值：1–100 的整数百分比，越界或非整数都要拒绝。
@@ -158,6 +173,7 @@ test('补栏选种按策略过滤：仅可用、金券计价、栏位匹配的�
     assert.equal(level.selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS }, 1).id, 2, 'level 策略取等级最高的可用窝用幼崽');
     assert.equal(level.selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS, ranch_strategy: 'preferred', ranch_coop_animal: 1 }, 1).id, 1);
     assert.equal(level.selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS, ranch_strategy: 'preferred', ranch_coop_animal: 3 }, 1), undefined, '指定动物不匹配栏位时不退而求其次');
+    assert.equal(level.selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS, ranch_strategy: 'giant_book', ranch_giant_book_fallback: 'preferred', ranch_coop_animal: 1 }, 1).id, 1, '巨大图鉴无目标时按自己的回退字段选择指定动物');
     assert.equal(level.selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS, ranch_strategy: 'preferred', ranch_coop_animal: 4 }, 1), undefined, '指定非金券商品时拒绝');
     const shed = loadAutomation({ goods }).selectAnimal(candidates, { ...RANCH_AUTOMATION_DEFAULTS }, 2);
     assert.equal(shed?.animal.husbandry_type, '棚', 'kind=2 只看棚用幼崽');
@@ -400,6 +416,183 @@ test('旧配置只有总开关时迁移成便便与松果两个独立开关', ()
     assert.deepEqual(migrateRanchMarketAutomation({ ranch_grass: true }), { ranch_grass: true }, '缺少旧总开关时不填充');
 });
 
+test('好友牧场是独立总开关，五个好友动作各自保留开关', () => {
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_friend_enabled, false, '总开关保守默认关闭');
+    assert.deepEqual([...RANCH_FRIEND_ACTION_KEYS], [
+        'ranch_stroke', 'ranch_friend_steal', 'ranch_friend_produce', 'ranch_friend_clean', 'ranch_friend_mosquito',
+    ]);
+    assert.ok(RANCH_SWITCH_KEYS.includes('ranch_friend_enabled'), '总开关必须可持久化，不能只由前端推导');
+    for (const key of RANCH_FRIEND_ACTION_KEYS) assert.notEqual(key, 'ranch_friend_enabled');
+});
+
+test('牧场模块、自家牧场与每日奖励都是独立总开关，迁移时由已有子动作推导', () => {
+    const { RANCH_OWN_ACTION_KEYS, RANCH_REWARD_ACTION_KEYS, migrateRanchMasterAutomation, isRanchActionActive } = require('../dist/config/ranch-automation');
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_enabled, true);
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_own_enabled, false);
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_reward_enabled, true);
+    for (const key of ['ranch_enabled', 'ranch_own_enabled', 'ranch_friend_enabled', 'ranch_reward_enabled'])
+        assert.ok(RANCH_SWITCH_KEYS.includes(key), `${key} 必须可持久化`);
+
+    const legacyOwn = migrateRanchMasterAutomation({ ranch_harvest: true });
+    assert.equal(legacyOwn.ranch_own_enabled, true, '旧配置已有自家动作时迁移为开启');
+    assert.equal(legacyOwn.ranch_enabled, true, '旧配置有生效动作时牧场总开关迁移为开启');
+    assert.equal(legacyOwn.ranch_reward_enabled, false, '旧配置没有每日奖励动作时不得凭空开启');
+
+    const legacyReward = migrateRanchMasterAutomation({ ranch_task: true });
+    assert.equal(legacyReward.ranch_reward_enabled, true);
+    assert.equal(legacyReward.ranch_own_enabled, false, '缺省分组不得被默认值覆盖成开启');
+    assert.equal(legacyReward.ranch_enabled, true);
+
+    const explicitOff = migrateRanchMasterAutomation({ ranch_enabled: false, ranch_own_enabled: false, ranch_reward_enabled: false, ranch_harvest: true, ranch_task: true });
+    assert.equal(explicitOff.ranch_enabled, false, '明确关闭的牧场总开关保持关闭');
+    assert.equal(explicitOff.ranch_own_enabled, false, '明确关闭的自家总开关保持关闭');
+    assert.equal(explicitOff.ranch_reward_enabled, false, '明确关闭的奖励总开关保持关闭');
+    assert.equal(explicitOff.ranch_harvest, true, '关闭总开关不得清空子动作');
+    assert.equal(explicitOff.ranch_task, true, '关闭总开关不得清空子动作');
+
+    const state = { ranch_enabled: true, ranch_own_enabled: false, ranch_harvest: true, ranch_task: true, ranch_reward_enabled: true };
+    assert.equal(isRanchActionActive(state, 'ranch_harvest'), false, '分组总开关关闭时自家动作不生效');
+    assert.equal(isRanchActionActive(state, 'ranch_task'), true, '每日奖励总开关开启时奖励动作生效');
+    state.ranch_enabled = false;
+    assert.equal(isRanchActionActive(state, 'ranch_task'), false, '牧场模块总开关关闭时全部动作不生效');
+    assert.ok(RANCH_OWN_ACTION_KEYS.includes('ranch_harvest'));
+    assert.ok(RANCH_REWARD_ACTION_KEYS.includes('ranch_task'));
+});
+
+test('好友牧场总开关迁移与保存：旧配置有子动作则开启，明确关闭后子动作原样保留', () => {
+    const { DEFAULT_ACCOUNT_CONFIG, normalizeAccountConfig } = require('../dist/config/account-config-rules');
+
+    const legacyOn = normalizeAccountConfig({
+        automation: { ranch_friend_steal: true, ranch_stroke: true, ranch_friend_mosquito: true },
+    }, DEFAULT_ACCOUNT_CONFIG, 'stored');
+    assert.equal(legacyOn.automation.ranch_friend_enabled, true, '旧配置已有好友动作时必须继续执行');
+    assert.equal(legacyOn.automation.ranch_friend_steal, true);
+    assert.equal(legacyOn.automation.ranch_stroke, true);
+
+    const legacyOff = normalizeAccountConfig({
+        automation: { ranch_friend_steal: false, ranch_friend_mosquito: false },
+    }, DEFAULT_ACCOUNT_CONFIG, 'stored');
+    assert.equal(legacyOff.automation.ranch_friend_enabled, false, '旧配置没有好友动作时不得凭空开启');
+
+    const explicitOff = normalizeAccountConfig({
+        automation: { ranch_friend_enabled: false, ranch_friend_steal: true, ranch_stroke: true },
+    }, DEFAULT_ACCOUNT_CONFIG, 'patch');
+    assert.equal(explicitOff.automation.ranch_friend_enabled, false);
+    assert.equal(explicitOff.automation.ranch_friend_steal, true, '关闭总开关不得清空子动作勾选');
+    assert.equal(explicitOff.automation.ranch_stroke, true, '关闭总开关不得清空子动作勾选');
+
+    const explicitOn = normalizeAccountConfig({
+        automation: { ranch_friend_enabled: true },
+    }, DEFAULT_ACCOUNT_CONFIG, 'patch');
+    assert.equal(explicitOn.automation.ranch_friend_enabled, true);
+    assert.equal(explicitOn.automation.ranch_friend_steal, false, '打开总开关不得顺手打开偷取');
+});
+
+test('好友牧场总开关在逐键补丁保存时不会被其它动作覆盖', () => {
+    const { DEFAULT_ACCOUNT_CONFIG, normalizeAccountConfig } = require('../dist/config/account-config-rules');
+
+    // 复现 /api/automation：整个 automation 对象按 Object.entries 逐键提交。
+    // 总开关后面的任意单键补丁都不得因缺省字段而把它重新推导成 false。
+    let persisted = normalizeAccountConfig({}, DEFAULT_ACCOUNT_CONFIG, 'stored');
+    const fullAutomation = { ...RANCH_AUTOMATION_DEFAULTS, ranch_friend_enabled: true };
+    let masterSaved = false;
+    for (const [key, value] of Object.entries(fullAutomation)) {
+        persisted = normalizeAccountConfig({ automation: { [key]: value } }, persisted, 'patch');
+        if (key === 'ranch_friend_enabled') masterSaved = true;
+        if (masterSaved) assert.equal(persisted.automation.ranch_friend_enabled, true, `逐键保存处理 ${key} 后总开关被意外关闭`);
+    }
+    assert.equal(persisted.automation.ranch_friend_steal, false, '总开关开启不应顺带打开任何好友子动作');
+
+    // 明确关闭总开关后，再单独更新好友子动作，也必须保持关闭并保留子动作配置。
+    persisted = normalizeAccountConfig({ automation: { ranch_friend_enabled: false } }, persisted, 'patch');
+    persisted = normalizeAccountConfig({ automation: { ranch_friend_steal: true } }, persisted, 'patch');
+    assert.equal(persisted.automation.ranch_friend_enabled, false, '单键更新子动作不得把明确关闭的总开关重新打开');
+    assert.equal(persisted.automation.ranch_friend_steal, true, '关闭总开关时仍应保留子动作配置');
+
+    // 自家牧场与每日奖励同样按逐键补丁保存：总开关不能被后续子键覆盖，也不能被子键自动改写。
+    persisted = normalizeAccountConfig({ automation: { ranch_own_enabled: false, ranch_harvest: true, ranch_reward_enabled: false, ranch_task: true } }, persisted, 'patch');
+    persisted = normalizeAccountConfig({ automation: { ranch_harvest: false } }, persisted, 'patch');
+    persisted = normalizeAccountConfig({ automation: { ranch_task: false } }, persisted, 'patch');
+    assert.equal(persisted.automation.ranch_own_enabled, false, '关闭任一自家子项不得自动关闭总开关');
+    assert.equal(persisted.automation.ranch_reward_enabled, false, '关闭任一奖励子项不得自动关闭总开关');
+    persisted = normalizeAccountConfig({ automation: { ranch_own_enabled: true, ranch_reward_enabled: true } }, persisted, 'patch');
+    assert.equal(persisted.automation.ranch_harvest, false, '重新打开自家总开关保留子项状态');
+    assert.equal(persisted.automation.ranch_task, false, '重新打开奖励总开关保留子项状态');
+});
+
+test('牧场任务通知同时检查牧场总开关与每日奖励总开关', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const source = fs.readFileSync(path.resolve(__dirname, '../src/services/task.ts'), 'utf8');
+    assert.match(source, /isRanchActionActive\(getAutomation\(\), 'ranch_task'\)/, 'core/src/services/task.ts 的牧场任务通知必须走统一门控');
+});
+
+test('自家牧场与每日奖励总开关关闭时不排巡查，重新开启保留配置', async () => {
+    const calls = [];
+    const automate = {
+        ranch_enabled: true,
+        ranch_own_enabled: false,
+        ranch_harvest: true,
+        ranch_reward_enabled: false,
+        ranch_task: true,
+    };
+    const level = loadAutomation({
+        automation: automate,
+        taskState: { doneToday: false, nextCheckAt: 0 },
+        operate: async (action) => { calls.push(action); return { status: 'ok' }; },
+    });
+    assert.equal(level.getRoutineState().doneToday, true, '分组总开关关闭时子动作仍为 true 也不能排入巡查');
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(calls, [], '分组总开关关闭时不执行任何牧场动作');
+
+    automate.ranch_own_enabled = true;
+    automate.ranch_reward_enabled = true;
+    assert.equal(level.getRoutineState().doneToday, false, '重新打开分组总开关后保留的子动作恢复排程');
+
+    automate.ranch_enabled = false;
+    assert.equal(level.getRoutineState().doneToday, true, '牧场总开关关闭时全部分组暂停');
+});
+
+test('好友牧场总开关关闭时不排巡查、不拜访，重新开启后保留的子动作恢复', async () => {
+    const visits = [];
+    const automation = {
+        ranch_friend_enabled: false,
+        ranch_friend_steal: true,
+        ranch_stroke: true,
+        ranch_friend_mosquito: true,
+    };
+    const level = loadAutomation({
+        automation,
+        friendDeps: {
+            roster: () => [{ gid: 1, name: 'A' }],
+            onVisit: gid => visits.push(gid),
+        },
+    });
+
+    assert.equal(level.getRoutineState().doneToday, true, '总开关关闭时子动作仍为 true 也不能排入巡查');
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, [], '总开关关闭时不得进入好友牧场');
+
+    automation.ranch_friend_enabled = true;
+    assert.equal(level.getRoutineState().doneToday, false, '重新打开总开关后保留的子动作应恢复排程');
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, [1], '重新打开总开关后应按保留的子动作拜访好友');
+});
+
+test('好友牧场总开关打开但没有任何子动作时不拜访好友', async () => {
+    const visits = [];
+    const level = loadAutomation({
+        automation: { ranch_friend_enabled: true },
+        friendDeps: {
+            roster: () => [{ gid: 1, name: 'A' }],
+            onVisit: gid => visits.push(gid),
+        },
+    });
+    assert.equal(level.getRoutineState().doneToday, true);
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, []);
+});
+
 test('连接不可继续时牧场不切场景、不执行动作，按重进场窗口退避', async () => {
     const calls = [];
     const level = loadAutomation({
@@ -421,7 +614,7 @@ test('牧场好友阶段按场景独立同步名单，并过滤黑名单', async
         const rosterCalls = [];
         const visits = [];
         const level = loadAutomation({
-            automation: { ranch_friend_steal: true },
+            automation: { ranch_friend_enabled: true, ranch_friend_steal: true },
             friendDeps: {
                 roster: () => roster,
                 blacklist: () => blacklist,
@@ -448,7 +641,7 @@ test('拜访被判定不是好友时请求主进程拉黑，其他网关错误�
         const blacklistRequests = [];
         const logs = [];
         const level = loadAutomation({
-            automation: { ranch_friend_steal: true },
+            automation: { ranch_friend_enabled: true, ranch_friend_steal: true },
             logs,
             friendDeps: {
                 roster: () => [{ gid: 7, name: 'C' }],
@@ -481,11 +674,91 @@ test('拜访被判定不是好友时请求主进程拉黑，其他网关错误�
 test('名单为空时不拜访任何好友', async () => {
     const visits = [];
     const level = loadAutomation({
-        automation: { ranch_friend_steal: true },
+        automation: { ranch_friend_enabled: true, ranch_friend_steal: true },
         friendDeps: { roster: () => [], onVisit: gid => visits.push(gid) },
     });
     await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
     assert.deepEqual(visits, [], '牧场名单为空时不发起拜访');
+});
+
+test('每日抚摸按好友牧场等级从高到低安排，同等级或未下发等级时保持名单顺序', async () => {
+    const visits = [];
+    // 名单本身按昵称排序（后端 friend-roster 的顺序），这里故意打乱等级：
+    // 拜访顺序应只看牧场等级；等级相同或缺失（旧数据/回包没带 field 25）时保持原名单顺序。
+    const level = loadAutomation({
+        automation: { ranch_friend_enabled: true, ranch_stroke: true },
+        friendDeps: {
+            roster: () => [
+                { gid: 1, name: 'A', bigFarmLevel: 40 },
+                { gid: 2, name: 'B', bigFarmLevel: 70 },
+                { gid: 3, name: 'C', bigFarmLevel: 70 },
+                { gid: 4, name: 'D' },
+                { gid: 5, name: 'E', bigFarmLevel: 55 },
+            ],
+            onVisit: gid => visits.push(gid),
+        },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, [2, 3, 5], '第一轮先摸牧场等级最高的两位（同等级按名单顺序），再顺延到 55 级');
+
+    visits.length = 0;
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, [1, 4, 2], '同一天内次数没用完就继续顺延：轮到 40 级、未下发等级的 D，再回到队首');
+});
+
+test('等级最高的好友没有可摸动物时顺着往下，次数被用完就停止', async () => {
+    const visits = [];
+    const level = loadAutomation({
+        automation: { ranch_friend_enabled: true, ranch_stroke: true },
+        friendDeps: {
+            roster: () => [
+                { gid: 1, name: 'A', bigFarmLevel: 80 },
+                { gid: 2, name: 'B', bigFarmLevel: 60 },
+                { gid: 3, name: 'C', bigFarmLevel: 50 },
+            ],
+            onVisit: gid => visits.push(gid),
+            // 第一位没有可抚摸的动物（什么也没摸到，次数不变）；第二位把当天剩余的抚摸次数用完。
+            visit: (_progress, gid) => (gid === 2 ? { times: { stroke: 0 }, results: [], yielded: false } : { times: {}, results: [], yielded: false }),
+        },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(visits, [1, 2], '最高等级好友没有可摸的就进入下一位，次数用完立刻停下，不再进入第三位');
+});
+
+test('抚摸顺序按北京时间每日重置，新一天重新从牧场等级最高的好友开始', async () => {
+    const visits = [];
+    const rosterCalls = [];
+    // 固定时间戳：只看北京时间日界，不依赖运行机器的时区。
+    const daySeconds = 86_400;
+    let nowSec = daySeconds * 20_000; // 北京时间当日 08:00
+    const level = loadAutomation({
+        automation: { ranch_friend_enabled: true, ranch_friend_steal: true },
+        friendDeps: {
+            nowSec: () => nowSec,
+            roster: () => [
+                { gid: 1, name: 'A', bigFarmLevel: 90 },
+                { gid: 2, name: 'B', bigFarmLevel: 80 },
+                { gid: 3, name: 'C', bigFarmLevel: 70 },
+                { gid: 4, name: 'D', bigFarmLevel: 60 },
+            ],
+            onRosterCall: () => rosterCalls.push(1),
+            onVisit: gid => visits.push(gid),
+        },
+    });
+    const run = () => level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    await run();
+    assert.deepEqual(visits, [1, 2, 3], '当天第一轮从最高的 90 级开始，每轮最多拜访三位');
+
+    visits.length = 0;
+    nowSec += 3600; // 当天稍后：保持轮询进度，不回到队首
+    await run();
+    assert.deepEqual(visits, [4, 1, 2], '同一游戏日继续轮询，不重新从队首开始');
+
+    visits.length = 0;
+    nowSec = daySeconds * 20_001; // UTC 次日 00:00 = 北京时间 08:00，已跨过游戏日
+    await run();
+    assert.deepEqual(visits, [1, 2, 3], '跨过北京时间零点后重新从牧场等级最高的好友开始');
+    assert.ok(rosterCalls.length >= 2, '新一天重新同步牧场名单，不复用昨天的缓存');
 });
 
 test('核对完待核对账本会重置让路退避，立刻允许重新进牧场', async () => {
@@ -497,4 +770,235 @@ test('核对完待核对账本会重置让路退避，立刻允许重新进牧�
     assert.ok(level.getRoutineState().nextCheckAt > Date.now(), '让路后应短暂退避');
     level.resetSchedule();
     assert.equal(level.getRoutineState().nextCheckAt, 0, '核对结果后必须立刻恢复巡查');
+});
+
+test('自动点亮巨大图鉴：窝按官方目标先放同种背包幼崽再购买，棚按各自可买目标/回退执行', async () => {
+    const raw = {
+        bag: {},
+        cells: {
+            facilities: [
+                { instance_id: '501', state: 1, ranch: { husbandry_type: 1, capacity: 5, animal_count: 2, animals: [], shelves: [] } },
+                { instance_id: '502', state: 1, ranch: { husbandry_type: 2, capacity: 3, animal_count: 2, animals: [], shelves: [] } },
+            ],
+        },
+    };
+    const stock = () => [
+        { id: 60002, animalId: 60002, count: '1', locked: false },
+        { id: 65002, animalId: 60002, count: '1', locked: false, giantCub: true },
+        // 鹅不是当前目标，巨大图鉴策略不得顺手消耗它的背包库存。
+        { id: 60003, animalId: 60003, count: '5', locked: false },
+    ];
+    const shopGoods = [
+        { id: '10003', available: true, maxCount: 99, remaining: null, price: { id: 1007, count: '1080' }, reward: { id: 60002, name: '鸭幼崽', count: '1' }, animal: { id: 60002, name: '鸭', enable_flag: true, husbandry_type: '窝' } },
+        { id: '10008', available: true, maxCount: 99, remaining: null, price: { id: 1007, count: '5640' }, reward: { id: 70001, name: '羊幼崽', count: '1' }, animal: { id: 70001, name: '羊', enable_flag: true, husbandry_type: '棚' } },
+    ];
+    const calls = [];
+    let bookReads = 0;
+    const logs = [];
+    const level = loadAutomation({
+        automation: { ranch_buy: true, ranch_strategy: 'giant_book', ranch_giant_book_fallback: 'level', ranch_check_minutes: 30 },
+        raw,
+        logs,
+        giantBook: async () => { bookReads++; return [
+            { animalId: 60002, fruitId: 2060002, sort: 1000002, name: '鸭', complete: false, giantTier: 0 },
+            { animalId: 60003, fruitId: 2060003, sort: 1000003, name: '鹅', complete: true, giantTier: 4 },
+        ]; },
+        cubs: [
+            [60002, { id: 60002, husbandry_type: '窝' }],
+            [65002, { id: 65002, husbandry_type: '窝', giantCubItemId: 65002 }],
+            [60003, { id: 60003, husbandry_type: '窝' }],
+            [70001, { id: 70001, husbandry_type: '棚' }],
+        ],
+        stateDeps: {
+            inventory: stock,
+            catalog: () => shopGoods,
+            balance: (_bag, id) => ({ total: String(id === 1007 ? 1_000_000 : stock().find(item => item.id === id)?.count ?? '0'), locked: '0' }),
+        },
+        prepareAction: async action => ({ label: action, skipped: false, costItems: [], rewards: [], expected: {} }),
+        operate: async (action, input) => {
+            calls.push({ action, input });
+            if (action === 'place') {
+                const pen = raw.cells.facilities.find(facility => String(facility.instance_id) === String(input.ranchId));
+                if (pen) pen.ranch.animal_count += input.count;
+            }
+            return { status: 'ok', costs: [], rewards: [], completed: 1 };
+        },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.equal(bookReads, 1, '窝和棚共用本轮同一次巨大图鉴读取');
+    const coopPlacements = calls.filter(call => call.action === 'place' && String(call.input.ranchId) === '501');
+    assert.deepEqual(coopPlacements.map(call => [call.input.itemId, call.input.count]), [[60002, 1], [65002, 1]], '只放养目标鸭的普通与巨大幼崽');
+    assert.ok(!calls.some(call => call.action === 'place' && call.input.itemId === 60003), '不能顺手放养非目标鹅幼崽');
+    assert.ok(calls.some(call => call.action === 'buy' && call.input.goodsId === '10003' && call.input.count === 1 && call.input.autoPlace === true), '放完背包鸭幼崽后购买剩余 1 个空位');
+    assert.ok(calls.some(call => call.action === 'buy' && call.input.goodsId === '10008'), '棚没有对应图鉴目标时按 level 回退购买羊幼崽');
+    assert.ok(logs.some(entry => entry.message.includes('窝补栏目标为鸭')));
+    assert.ok(logs.some(entry => entry.message.includes('棚没有当前可购买的未点亮目标，回退为按等级优先')));
+});
+
+test('自动点亮巨大图鉴：图鉴读取失败时不触发回退购买', async () => {
+    const raw = {
+        bag: {},
+        cells: { facilities: [{ instance_id: '501', state: 1, ranch: { husbandry_type: 1, capacity: 3, animal_count: 0, animals: [], shelves: [] } }] },
+    };
+    const calls = [];
+    const logs = [];
+    const level = loadAutomation({
+        automation: { ranch_buy: true, ranch_strategy: 'giant_book', ranch_giant_book_fallback: 'level', ranch_check_minutes: 30 },
+        raw,
+        logs,
+        giantBook: async () => { throw Object.assign(new Error('图鉴结构异常'), { code: 'RANCH_RESPONSE_MISMATCH' }); },
+        stateDeps: {
+            catalog: () => [{ id: '10003', available: true, maxCount: 99, remaining: null, price: { id: 1007, count: '1080' }, animal: { id: 60002, name: '鸭', enable_flag: true, husbandry_type: '窝' } }],
+            balance: () => ({ total: '1000000', locked: '0' }),
+        },
+        prepareAction: async action => ({ label: action, skipped: false, costItems: [], rewards: [], expected: {} }),
+        operate: async (action, input) => { calls.push({ action, input }); return { status: 'ok', costs: [], rewards: [], completed: 1 }; },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(calls, [], '读取图鉴失败后的本轮不得购买或放养任何动物');
+    assert.ok(logs.some(entry => entry.message.includes('自动点亮巨大图鉴读取失败')));
+});
+
+test('自动点亮巨大图鉴：没有空位时不请求图鉴接口', async () => {
+    let reads = 0;
+    const raw = {
+        bag: {},
+        cells: { facilities: [{ instance_id: '501', state: 1, ranch: { husbandry_type: 1, capacity: 2, animal_count: 2, animals: [], shelves: [] } }] },
+    };
+    const level = loadAutomation({
+        automation: { ranch_buy: true, ranch_strategy: 'giant_book', ranch_giant_book_fallback: 'level', ranch_check_minutes: 30 },
+        raw,
+        giantBook: async () => { reads++; return []; },
+        stateDeps: { catalog: () => [], balance: () => ({ total: '0', locked: '0' }) },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.equal(reads, 0, '栏舍已满时不在补栏阶段读取巨大图鉴');
+});
+
+test('自动点亮巨大图鉴：读取期间策略变化后放弃旧目标，不继续下单', async () => {
+    const raw = {
+        bag: {},
+        cells: { facilities: [{ instance_id: '501', state: 1, ranch: { husbandry_type: 1, capacity: 3, animal_count: 1, animals: [], shelves: [] } }] },
+    };
+    const automation = { ranch_buy: true, ranch_strategy: 'giant_book', ranch_giant_book_fallback: 'level', ranch_check_minutes: 30 };
+    const calls = [];
+    const logs = [];
+    const level = loadAutomation({
+        automation,
+        raw,
+        logs,
+        giantBook: async () => {
+            automation.ranch_strategy = 'level';
+            return [{ animalId: 60002, fruitId: 2060002, sort: 1000002, name: '鸭', complete: false }];
+        },
+        stateDeps: {
+            catalog: () => [{ id: '10003', available: true, maxCount: 99, remaining: null, price: { id: 1007, count: '1080' }, animal: { id: 60002, name: '鸭', enable_flag: true, husbandry_type: '窝' } }],
+            balance: () => ({ total: '1000000', locked: '0' }),
+        },
+        prepareAction: async action => ({ label: action, skipped: false, costItems: [], rewards: [], expected: {} }),
+        operate: async (action, input) => { calls.push({ action, input }); return { status: 'ok', costs: [], rewards: [], completed: 1 }; },
+    });
+    await level.run({ farmDeadline: () => Infinity, canContinue: () => true });
+    assert.deepEqual(calls, [], '目标选择期间设置变化时不能拿旧目标继续放养或购买');
+    assert.ok(logs.some(entry => entry.message.includes('设置已变化，放弃本轮补栏目标')));
+});
+
+// ===== 只买折扣的松果换化肥（ranch_market_discount_pinecone）=====
+// 2026-12-21 实测集市：农场精选货架里只有松果换化肥会打折（原价 750 / 2850 / 5400 松果换 1/4/8 小时），
+// 便便特惠、金券好物不打折。Discount 开关只兑「松果计价 + 有机化肥 + discounted===true」的商品。
+
+function loadMarketAutomation({ goods, balances = {}, automation = {}, checkedCalls = [] } = {}) {
+    const raw = { bag: {}, cells: { facilities: [] } };
+    const buy = (item, count) => ({ label: '集市兑换', skipped: false, costItems: [{ id: item.price.id, count: String(Number(item.price.count) * count) }], rewards: [{ id: item.reward.id, count: String(count) }], expected: {} });
+    const level = loadAutomation({
+        automation: { ...automation, ranch_check_minutes: 30 },
+        raw,
+        stateDeps: {
+            market: () => ({ opened: true, present: true, periodDay: 1, roundIndex: 1, goods: goods.map(g => ({ ...g })) }),
+            balance: (_bag, id) => ({ total: String(balances[id] ?? 0), locked: '0' }),
+        },
+        prepareAction: async (action, input) => {
+            const item = goods.find(g => g.id === input.goodsId);
+            checkedCalls.push({ action, input, price: item.price });
+            return buy(item, input.count);
+        },
+        operate: async (action, input) => { checkedCalls.push({ operate: input }); return { status: 'ok' }; },
+    });
+    return level;
+}
+
+test('只买折扣松果：只兑 discounted=true 的松果化肥，原价、便便、金券都不买', async () => {
+    // 带折扣标记的典型商品集合：松果 8h 打折（9001），松果 4h 未打折（9002），松果 1h 打折（9003）；
+    // 便便 4h 打折标记（不该兑，货币不对）；金券好物打折标记（不该兑）。
+    const goods = [
+        { id: 9001, available: true, remaining: 2, reward: { id: 80013, count: '1' }, price: { id: 1008, count: '2700' }, discounted: true },
+        { id: 9002, available: true, remaining: 2, reward: { id: 80012, count: '1' }, price: { id: 1008, count: '2850' }, discounted: false },
+        { id: 9003, available: true, remaining: 1, reward: { id: 80011, count: '1' }, price: { id: 1008, count: '375' }, discounted: true },
+        { id: 9011, available: true, remaining: 5, reward: { id: 80012, count: '1' }, price: { id: 7002, count: '12' }, discounted: true },
+        { id: 9012, available: true, remaining: 5, reward: { id: 80012, count: '1' }, price: { id: 1007, count: '999' }, discounted: true },
+    ];
+    const calls = [];
+    // 只开折扣松果开关：普通松果、便便开关都关着
+    const level = loadMarketAutomation({ goods, balances: { 1008: 5000, 7002: 100, 1007: 999999 }, automation: { ranch_market_discount_pinecone: true }, checkedCalls: calls });
+    await level.run({ farmDeadline: () => Infinity });
+    const bought = calls.filter(c => c.operate).map(c => ({ goodsId: c.operate.goodsId, count: c.operate.count }));
+    assert.deepEqual(bought.map(b => b.goodsId).sort(), [9001, 9003].sort(), '只买带折扣标记的松果商品');
+    assert.ok(bought.every(b => b.goodsId !== 9002), '不打折的松果化肥不买');
+    assert.ok(!bought.some(b => b.goodsId === 9011 || b.goodsId === 9012), '便便/金券商品即使在打折也不买');
+    // 余额 5000 松果：先 8h 折后 2700×1（限购 2 → 最多付 5400，余额只够 1 件）→ 再 1h 折后 375×1
+    const h8 = bought.find(b => b.goodsId === 9001);
+    const h1 = bought.find(b => b.goodsId === 9003);
+    assert.equal(h8.count, 1, '8 小时按余额与限购取小，折后价 2700');
+    assert.equal(h1.count, 1, '1 小时折后价 375');
+    const paid = calls.filter(c => c.operate).map(c => c.input ? null : null);
+    // 验证报价用的是折后价，不是原价
+    const priceUsed = calls.filter(c => c.action === 'exchange').map(c => ({ goodsId: c.input.goodsId, price: c.price.count }));
+    assert.ok(priceUsed.every(p => p.goodsId === 9001 && p.price === '2700' || p.goodsId === 9003 && p.price === '375'));
+});
+
+test('只买折扣松果：全不打折时一件也不买，普通松果开关仍按原价买（两者互不替代）', async () => {
+    const goods = [
+        { id: 9002, available: true, remaining: 2, reward: { id: 80012, count: '1' }, price: { id: 1008, count: '2850' }, discounted: false },
+    ];
+    // 只开折扣开关：没有折扣 → 不兑
+    const none = [];
+    await loadMarketAutomation({ goods, balances: { 1008: 10000 }, automation: { ranch_market_discount_pinecone: true }, checkedCalls: none }).run({ farmDeadline: () => Infinity });
+    assert.deepEqual(none.filter(c => c.operate), [], '没有折扣时一件不买');
+    // 只开普通松果开关：不打折也按原价买
+    const normal = [];
+    await loadMarketAutomation({ goods, balances: { 1008: 10000 }, automation: { ranch_market_organic_pinecone: true }, checkedCalls: normal }).run({ farmDeadline: () => Infinity });
+    const bought = normal.filter(c => c.operate).map(c => c.operate.goodsId);
+    assert.ok(bought.includes(9002), '普通松果开关照旧，不受折扣开关影响');
+    // 两个都开：同一商品被两边选中时也只兑一次（completedSteps 去重）
+    const both = [];
+    await loadMarketAutomation({ goods: [{ ...goods[0], discounted: true }], balances: { 1008: 10000 }, automation: { ranch_market_discount_pinecone: true, ranch_market_organic_pinecone: true }, checkedCalls: both }).run({ farmDeadline: () => Infinity });
+    const bothBought = both.filter(c => c.operate).map(c => c.operate.goodsId);
+    assert.equal(bothBought.filter(id => id === 9002).length, 1, '两个开关同时命中同一商品时不得买两次');
+});
+
+test('只买折扣松果：旧的 market 桩没有 discounted 字段时不当成折扣', async () => {
+    const goods = [
+        { id: 9002, available: true, remaining: 2, reward: { id: 80012, count: '1' }, price: { id: 1008, count: '2850' } },
+    ];
+    const calls = [];
+    await loadMarketAutomation({ goods, balances: { 1008: 10000 }, automation: { ranch_market_discount_pinecone: true }, checkedCalls: calls }).run({ farmDeadline: () => Infinity });
+    assert.deepEqual(calls.filter(c => c.operate), [], '缺少折扣标记（旧后端/未打折）不买');
+});
+
+test('只买折扣松果：开关开时排入巡查，关时不排；到账/到访唤醒也认它', () => {
+    const state = loadAutomation({ automation: { ranch_market_discount_pinecone: true } }).getRoutineState();
+    assert.equal(state.doneToday, false, '折扣松果开关打开即有待查标记，排入巡查');
+    assert.equal(loadAutomation({ automation: { ranch_market_discount_pinecone: false } }).getRoutineState().doneToday, true, '默认关闭不排入巡查');
+    assert.equal(RANCH_AUTOMATION_DEFAULTS.ranch_market_discount_pinecone, false, '消耗资源的兑换类动作默认关闭');
+    assert.ok(RANCH_SWITCH_KEYS.includes('ranch_market_discount_pinecone'), '必须是可持久化的开关');
+    const { RANCH_OWN_ACTION_KEYS, isRanchActionActive, isRanchMarketEnabled, isRanchMarketCurrencyEnabled, migrateRanchMarketAutomation } = require('../dist/config/ranch-automation');
+    assert.ok(RANCH_OWN_ACTION_KEYS.includes('ranch_market_discount_pinecone'), '受自家牧场总开关门控');
+    assert.equal(isRanchActionActive({ ranch_enabled: true, ranch_own_enabled: false, ranch_market_discount_pinecone: true }, 'ranch_market_discount_pinecone'), false, '自家牧场总开关关时不生效');
+    assert.equal(isRanchActionActive({ ranch_enabled: true, ranch_own_enabled: true, ranch_market_discount_pinecone: true }, 'ranch_market_discount_pinecone'), true);
+    assert.equal(isRanchMarketEnabled({ ranch_enabled: true, ranch_own_enabled: true, ranch_market_discount_pinecone: true }), true, '只开折扣松果也算集市兑换启用');
+    assert.equal(isRanchMarketCurrencyEnabled({ ranch_market_discount_pinecone: true }, 1008), true, '松果到账唤醒要认折扣开关');
+    assert.equal(isRanchMarketCurrencyEnabled({ ranch_market_discount_pinecone: true }, 7002), false, '折扣开关与便便无关');
+    assert.equal(isRanchMarketCurrencyEnabled({ ranch_market_discount_pinecone: false }, 1008), false, '折扣开关关着不算松果启用（旧总开关也没开）');
+    assert.equal(isRanchMarketCurrencyEnabled({ ranch_market_organic_pinecone: true }, 1008), true, '普通松果开关照旧启用');
+    assert.deepEqual(migrateRanchMarketAutomation({ ranch_market_organic: true }), { ranch_market_organic: true, ranch_market_organic_poop: true, ranch_market_organic_pinecone: true }, '旧配置迁移不凭空打开折扣开关');
 });

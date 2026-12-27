@@ -5,9 +5,9 @@ import shareRewardInstances from '../activity-data/share-reward-instances.json';
 import pendingContent from '../activity-data/pending-content.json';
 
 const LongModule = require('long');
-const { sendMsgAsync, GatewayError } = require('../utils/network');
+const { sendMsgAsync, GatewayError, getUserState } = require('../utils/network');
 const { types } = require('../utils/proto');
-const { getItemById, getItemImageById, getEffectiveSellInfo, getMutantEffectsByIds } = require('../config/gameConfig');
+const { getItemById, getItemImageById, getEffectiveSellInfo, getMutantEffectsByIds, getMutantEffectRaw } = require('../config/gameConfig');
 const { getServerTimeSec, getSystemDateKey } = require('../utils/utils');
 const { getBag, getBagItems } = require('./warehouse');
 const { getActivityWindows, getSellConditionContext } = require('./activity-windows');
@@ -20,6 +20,7 @@ const { createQixiActivityService } = require('./activity-center/qixi');
 const { createQingMeiActivityService } = require('./activity-center/qingmei');
 const { createPetDiaryService } = require('./activity-center/pet-diary');
 const { createYishuHuanfuActivityService } = require('./activity-center/yishuhuanfu');
+const { createWinterWishActivityService } = require('./activity-center/winter-wish');
 const { createTravelService } = require('./activity-center/travel');
 const {
     createEmptyCharityRedFlowerState,
@@ -328,6 +329,7 @@ const {
 const {
     getCurrentQingMeiActivity,
     claimQingMeiDailySeed,
+    purchaseQingMeiMallOffer,
     startQingMeiBrew,
     continueQingMeiBrew,
     settleQingMeiBrew,
@@ -338,6 +340,7 @@ const {
     getBag,
     getBagItems,
     getMutantEffectsByIds,
+    getMutantEffectRaw,
     getActivityWindows,
     getSystemDateKey,
     reportActivityShare,
@@ -351,6 +354,7 @@ const {
     activityWindowIsActive,
     serializeMutation,
     getActivityCenterSnapshot,
+    getUserState,
 });
 
 function readBagBalances(bagReply: any, currencyIds: string[]): Map<string, string> {
@@ -389,6 +393,8 @@ function buildActivityDirectory(windows: any[], season: any, shop: any, solarTer
         const id = String(window?.id || '').trim();
         if (!id) continue;
         const shareInstance = shareRewardInstances.find(entry => entry.activityId === id);
+        // 分享子活动归属主活动页面，不在活动目录里单独显示卡片，避免同一玩法出现两个入口。
+        if ((shareInstance as any)?.hideInDirectory) continue;
         const placeholder = pendingContent.activities.find(entry => entry.activityIds.includes(id));
         const name = shareInstance?.title || String(window?.name || '').trim() || placeholder?.name || `活动 ${id}`;
         const startTime = Number(window?.beginTime) || 0;
@@ -569,6 +575,8 @@ async function getCurrentYishuHuanfuActivity() {
     return yishuHuanfuService.getCurrentYishuHuanfuActivity();
 }
 
+const winterWishService = createWinterWishActivityService();
+
 const travelService = createTravelService({
     types, sendMsgAsync, getBag, getBagItems, getServerTimeSec,
     int64String, int64Number, itemDto, businessError, serializeMutation,
@@ -623,6 +631,7 @@ module.exports = {
     claimClaimableSolarTerms,
     getCurrentQingMeiActivity,
     claimQingMeiDailySeed,
+    purchaseQingMeiMallOffer,
     startQingMeiBrew,
     continueQingMeiBrew,
     settleQingMeiBrew,
@@ -633,6 +642,9 @@ module.exports = {
     claimCharityRedFlowerDailyGift,
     claimCharityRedFlowerProgressReward,
     getCurrentYishuHuanfuActivity: yishuHuanfuService.getCurrentYishuHuanfuActivity,
+    getWinterWishActivity: winterWishService.getWinterWishActivity,
+    drawWinterWish: winterWishService.drawWinterWish,
+    exchangeWinterWishGoods: winterWishService.exchangeWinterWishGoods,
     claimYishuHuanfuSeeds: yishuHuanfuService.claimYishuHuanfuSeeds,
     sellYishuHuanfuSweetPotato: yishuHuanfuService.sellYishuHuanfuSweetPotato,
     refreshYishuHuanfuQuote: yishuHuanfuService.refreshYishuHuanfuQuote,

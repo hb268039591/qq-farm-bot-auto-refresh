@@ -181,7 +181,7 @@ function requestClean(gid: string, name: string) {
     action: 'cleanFriend',
     input: { hostGid: gid },
     title: `清理${name}的栏舍`,
-    note: '只清理他人投放且允许清理的危险物，自己放的蚊子不会被清除。',
+    note: '只清理他人投放且允许清理的蚊子或便便，自己放的蚊子不会被清除。',
   })
 }
 
@@ -405,6 +405,13 @@ watch(currentAccountId, () => {
                   <p class="shrink-0 text-[12px] text-gray-400">
                     {{ friend.gid }}
                   </p>
+                  <!-- 牧场等级来自后端名单：每日抚摸按它从高到低安排，卡片上标出来方便核对顺序。 -->
+                  <span
+                    v-if="friend.bigFarmLevel > 0"
+                    class="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  >
+                    牧场 Lv.{{ friend.bigFarmLevel }}
+                  </span>
                 </div>
                 <!-- 巡查判据由后端整条下发，这里只做展示，不自行推断可偷/可帮生产/可清理。 -->
                 <div class="mt-1 flex flex-wrap gap-1">

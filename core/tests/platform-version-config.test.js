@@ -130,12 +130,55 @@ test('parallel QQ and WeChat workers select their own protocol, App ID and WASM'
     assert.equal(result[1].host.appId, 'wx5306c5978fdb76e4');
     assert.equal(result[1].host.deviceText, undefined);
     assert.equal(result[1].host.userDataPath, undefined);
-    // 2026-12-04 起 QQ 与微信各自下发独立构建：文件、哈希与版本号都不同。
+    // 2026-12-25 起 QQ 与微信各自下发独立构建：文件、哈希与版本号都不同。
     assert.notEqual(result[0].build.file, result[1].build.file);
-    assert.equal(result[0].build.version, 'v3.9.0.1797075610');
-    assert.equal(result[1].build.version, 'v3.9.0.1797074874');
-    assert.equal(result[0].build.sha256, '661c420379be59ff9b73602e3451e262b53203505f8be04c3127d363dcc0e68c');
-    assert.equal(result[1].build.sha256, '0032b0db35e643ba3bd1c14484f0161a0cc5c177a5b9e40ec9f49cae2d5e89c4');
+    assert.equal(result[0].build.version, 'v3.9.0.1798110877');
+    assert.equal(result[1].build.version, 'v3.9.0.1798110183');
+    assert.equal(result[0].build.sha256, 'a7b1934b07b296304831e085470d7ee358a21b256d0331b727b15c468c025422');
+    assert.equal(result[1].build.sha256, '1e4294c22c8944ac2adf245acfc73636caa36d4edf463b0f92def736989c4aa6');
+});
+
+test('previous built-in default version migrates even when it was saved later than the new evidence time', () => {
+    const h = memoryStore({
+        clientVersion: '1.18.2.24_20261218',
+        clientVersionUpdatedAt: Date.now(),
+        deviceInfo: { clientVersion: '1.18.2.24_20261218', os: 'Windows' },
+    });
+    const saved = h.store.getSystemConfig();
+    assert.equal(saved.clientVersion, config.DEFAULT_CLIENT_VERSION);
+    assert.equal(saved.deviceInfo.clientVersion, config.DEFAULT_CLIENT_VERSION);
+    assert.equal(saved.clientVersionUpdatedAt, config.DEFAULT_CLIENT_VERSION_UPDATED_AT);
+    assert.equal(h.saved().systemConfig.clientVersion, config.DEFAULT_CLIENT_VERSION);
+});
+
+test('editing the top-level client version is not reverted by the stale deviceInfo copy', () => {
+    const h = memoryStore(null);
+    const defaults = config.getDefaultSystemConfig();
+    h.store.setSystemConfig({ ...defaults });
+    const current = h.store.getSystemConfig();
+    const nextVersion = '1.18.9.9_20261220';
+    const saved = h.store.setSystemConfig({
+        ...current,
+        clientVersion: nextVersion,
+        deviceInfo: { ...current.deviceInfo, clientVersion: current.clientVersion },
+    });
+    assert.equal(saved.clientVersion, nextVersion);
+    assert.equal(saved.deviceInfo.clientVersion, nextVersion);
+    assert.ok(saved.clientVersionUpdatedAt > config.DEFAULT_CLIENT_VERSION_UPDATED_AT);
+});
+
+test('editing the WeChat version keeps the QQ version and device snapshot intact', () => {
+    const h = memoryStore(null);
+    const defaults = config.getDefaultSystemConfig();
+    h.store.setSystemConfig({ ...defaults });
+    const current = h.store.getSystemConfig();
+    const saved = h.store.setSystemConfig({
+        ...current,
+        wxClientVersion: '1.18.9.9_wx',
+    });
+    assert.equal(saved.wxClientVersion, '1.18.9.9_wx');
+    assert.equal(saved.clientVersion, config.DEFAULT_CLIENT_VERSION);
+    assert.equal(saved.deviceInfo.clientVersion, config.DEFAULT_CLIENT_VERSION);
 });
 
 test('saving or resetting connection settings never restarts live QQ or WeChat accounts', () => {

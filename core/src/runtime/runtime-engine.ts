@@ -10,6 +10,9 @@ const { createDataProvider } = require('./data-provider');
 const { createReloginReminderService } = require('./relogin-reminder');
 const { createRuntimeState } = require('./runtime-state');
 const { createWorkerManager } = require('./worker-manager');
+const { createWxKickoutRecoveryService } = require('./wx-kickout-recovery');
+const { WxLoginService } = require('../services/wx-login/service');
+const { wxCredentialStore } = require('../services/wx-login/credential-store');
 
 const { listHostedSessions, findAccountSession } = require('../session/ipc');
 
@@ -69,8 +72,23 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         sendConfiguredPush,
     } = reloginReminder;
 
+    const wxLogin = new WxLoginService();
+    // 多渠道凭据复用上游的续期、轮换落盘与失效判断；重登排程统一由五分钟刷新器管理。
+    const wxRecovery = createWxKickoutRecoveryService({
+        store, credentialStore: wxCredentialStore,
+        startWorker: (account: any) => startWorker(account),
+        isAccountRunning: (id: string) => !!workers[id],
+        allowRunningStartupRefresh: true,
+        pauseKeepaliveOnStop: true,
+        issueCode: (loginBuffer: string, appId: string, options: any = {}) =>
+            wxLogin.issueCode({ loginBuffer, provider: options.provider } as any, appId, options),
+        refreshLoginBuffer: (credential: any, options: any) => wxLogin.refreshLoginBuffer(credential, options),
+        refreshOAuthToken: (credential: any, options: any) => wxLogin.refreshOAuthToken(credential, options),
+        log, addAccountLog,
+    });
     const autoCodeRefresh = createAutoCodeRefreshService({
         store, log, addAccountLog,
+        wxLogin, credentialStore: wxCredentialStore, wxRecovery,
         resolveWorkerControls: () => ({ startWorker, stopWorker, restartWorker,
             startAccountWorker, resumeAccountWorker, stopAccountWorker,
             hasWorker: (id: string) => !!workers[id],
@@ -130,6 +148,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         restartWorker: autoCodeRefresh.restartAccount,
         rescheduleAutoCodeRefresh: autoCodeRefresh.rescheduleAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
+        onWxCredentialBound: autoCodeRefresh.onCredentialBound,
     });
 
     runtimeEvents.on('log', (entry: any) => {
@@ -213,6 +232,10 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         await detachManagedWorkers();
     }
 
+    function shutdown(): void {
+        stopAllAccounts();
+    }
+
     return {
         store,
         runtimeEvents,
@@ -222,6 +245,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         startAllAccounts,
         stopAllAccounts,
         detachAllWorkers,
+        shutdown,
         broadcastConfigToWorkers,
         broadcastGameConfigReload,
         startWorker,

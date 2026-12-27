@@ -5,6 +5,7 @@ const test = require('node:test');
 const protobuf = require('protobufjs');
 
 const { createTravelService } = require('../dist/services/activity-center/travel');
+const { runWithLedgerSource } = require('../dist/utils/request-context');
 
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/travel-capture.json'), 'utf8'));
 const hex = (value) => Buffer.from(String(value || ''), 'hex');
@@ -62,6 +63,7 @@ async function loadTypes() {
         'AgreeCardRequestRequest', 'AgreeCardRequestReply',
         'RejectCardRequestRequest', 'RejectCardRequestReply',
         'ClearNewCardsRequest', 'ClearNewCardsReply',
+        'ClaimBookProgressRewardRequest', 'ClaimBookProgressRewardReply',
     ])
         types[`CardBook${name}`] = root.lookupType(`gamepb.cardbookpb.${name}`);
     return types;
@@ -861,6 +863,45 @@ test('行囊购买：回包正常时仍解析获得的食物与消耗货币', as
     assert.equal(result.cost[0].id, '1001');
 });
 
+test('行囊购买带显式流水归因：手工与自动化前缀、数量总价正确', async () => {
+    const types = await loadTypes();
+    const replyBytes = types.BuyGoodsReply.encode(types.BuyGoodsReply.fromObject({
+        get_items: [{ id: 8010011, count: 1 }],
+        cost_items: [{ id: 1001, count: 10000 }],
+    })).finish();
+
+    const manual = buildHarness(types, { BuyGoods: Buffer.from(replyBytes).toString('hex') });
+    await manual.service.buyTravelFood('acc', '30001', 1);
+    const manualAttr = manual.sent.find(row => row.method === 'BuyGoods').options.ledgerAttribution;
+    assert.deepEqual(manualAttr, {
+        key: 'travel.manual.buy_food:8010011',
+        label: '宠物旅行 已购买「宠物香肠」×1（金币 10000）',
+        summary: '宠物旅行 购买「宠物香肠」',
+        method: 'TravelService.BuyGoods',
+    });
+
+    const auto = buildHarness(types, { BuyGoods: Buffer.from(replyBytes).toString('hex') });
+    await runWithLedgerSource('宠物旅行自动', () => auto.service.buyTravelFood(undefined, '30001', 2));
+    const autoAttr = auto.sent.find(row => row.method === 'BuyGoods').options.ledgerAttribution;
+    assert.deepEqual(autoAttr, {
+        key: 'travel.auto.buy_food:8010011',
+        label: '宠物旅行自动 已购买「宠物香肠」×2（金币 20000）',
+        summary: '宠物旅行自动 购买「宠物香肠」',
+        method: 'TravelService.BuyGoods',
+    });
+});
+
+test('金豆来源的宠物来信领取也带显式归因，不再显示其他变动', async () => {
+    const types = await loadTypes();
+    const harness = buildHarness(types, { ...replies, ClaimLetter: '' });
+    await runWithLedgerSource('宠物旅行自动', () => harness.service.claimTravelLetter());
+    const attr = harness.sent.find(row => row.method === 'ClaimLetter').options.ledgerAttribution;
+    assert.equal(attr.key, 'travel.auto.claim_letter');
+    assert.equal(attr.label, '宠物旅行自动 已领取宠物来信奖励');
+    assert.equal(attr.summary, '宠物旅行自动 领取宠物来信奖励');
+    assert.equal(attr.method, 'TravelService.ClaimLetter');
+});
+
 test('玩具没库存时出发请求省略 toy 子消息', async () => {
     const types = await loadTypes();
     const harness = buildHarness(types, replies);
@@ -1062,4 +1103,63 @@ test('名单里没有的 uid 才回退好友列表，且十分钟内只拉一次
 
     await service.getTravelCardHolders('1700003');
     assert.equal(friendListCalls, 1, 'TTL 内的第二次查询不该再拉好友列表');
+});
+
+/**
+ * 四川图鉴进度奖励（抓包 gate-obt 15:06/15:08，2026-12-16 实测修正）：
+ * 请求体 4B 密文解密成 `08001001`——field1 是档位序号、field2 固定 1。
+ * 第 1 档两种解读字节恰好相同，第 2 档起必须发 `08 02 10 01`，旧字节 `08 00 10 02`
+ * 会被判 1000020 参数错误。
+ */
+test('领取图鉴进度奖励固定发 08001001，claimed 序号映射回门槛', async () => {
+    const types = await loadTypes();
+    const harness = buildHarness(types, {
+        ...replies,
+        // 抓包原文：{items:[{id:1002,count:200,...}], album:{book:1, claimed:[1]}}
+        ClaimBookProgressReward: '0a1108ea0710c801188092b8c398feffffff0112050801120101',
+    });
+    const result = await harness.service.claimBookProgressReward(undefined, 5);
+
+    const sent = harness.sent.filter(row => row.method === 'ClaimBookProgressReward');
+    assert.equal(sent.length, 1);
+    // 抓包解密是 08001001：官方客户端固定发送 08 00 10 01，不传档位序号
+    assert.equal(sent[0].body.toString('hex'), '08001001');
+    assert.equal(result.alreadyClaimed, false);
+    assert.equal(result.tier, 1);
+    // 回包 claimed 是序号 1 → 对外仍按门槛 5 表达
+    assert.deepEqual(result.claimed, [5]);
+    assert.equal(result.items[0].id, '1002');
+    assert.equal(Number(result.items[0].count), 200);
+});
+
+test('第二档/第三档仍固定发送 08001001（官方客户端 3333.har 实测）', async () => {
+    const types = await loadTypes();
+    for (const [target, claimedTier] of [[10, 2], [20, 3]]) {
+        const replyHex = `0a1108ea0710c801188092b8c398feffffff011205080112010${claimedTier}`;
+        const harness = buildHarness(types, {
+            ...replies,
+            ClaimBookProgressReward: replyHex,
+        });
+        await harness.service.claimBookProgressReward(undefined, target);
+        const sent = harness.sent.filter(row => row.method === 'ClaimBookProgressReward');
+        assert.equal(sent[0].body.toString('hex'), '08001001');
+    }
+});
+
+test('领取图鉴进度奖励：服务端回「已领取」按幂等终态处理，不当失败', async () => {
+    const types = await loadTypes();
+    const harness = buildHarness(types, replies, {
+        ClaimBookProgressReward: { code: 1000032, message: '该档位已经领取' },
+    });
+    const result = await harness.service.claimBookProgressReward(undefined, 5);
+    assert.equal(result.alreadyClaimed, true);
+    assert.deepEqual(result.claimed, [5]);
+});
+
+test('领取图鉴进度奖励：非「已领取」的拒绝要继续抛错，方便界面显示原因', async () => {
+    const types = await loadTypes();
+    const harness = buildHarness(types, replies, {
+        ClaimBookProgressReward: { code: 1000020, message: '请求参数错误' },
+    });
+    await assert.rejects(harness.service.claimBookProgressReward(undefined, 5), /请求参数错误/);
 });

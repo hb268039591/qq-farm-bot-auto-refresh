@@ -2,7 +2,8 @@ export {};
 
 const { getItemById, getItemImageById } = require('../config/gameConfig');
 const fs = require('node:fs');
-const { getResourcePath } = require('../config/runtime-paths');
+const path = require('node:path');
+const { getResourcePath, getDataFile } = require('../config/runtime-paths');
 const config = (name: string) => JSON.parse(fs.readFileSync(getResourcePath('gameConfig', 'collections', `${name}.json`), 'utf8'));
 const seriesConfig = config('CollectionSeries');
 const itemConfig = config('CollectionItem');
@@ -131,6 +132,33 @@ function normalizeCollections(reply: any): any {
 }
 
 let pendingSnapshot: Promise<any> | null = null;
+let lastGoodSnapshot: any = null;
+
+function collectionCacheFile(): string {
+    const id = String(process.env.FARM_ACCOUNT_ID || 'default').replace(/[^\w.-]/g, '_') || 'default';
+    return getDataFile(path.join('collections-cache', `${id}.json`));
+}
+
+function readCachedSnapshot(): any {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(collectionCacheFile(), 'utf8'));
+        const data = parsed?.data ?? parsed;
+        return data && Array.isArray(data.series) ? data : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeCachedSnapshot(snapshot: any): void {
+    try {
+        const file = collectionCacheFile();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ updatedAt: Date.now(), data: snapshot }));
+    } catch {
+        // 缓存写不进去不影响正常读取
+    }
+}
+
 async function readCollectionsReply(): Promise<any> {
     const { sendMsgAsync } = require('../utils/network');
     const { types } = require('../utils/proto');
@@ -142,7 +170,24 @@ async function readCollectionsReply(): Promise<any> {
 function getCollectionsSnapshot(options: { fresh?: boolean } = {}): Promise<any> {
     if (options.fresh) return readCollectionsReply().then(normalizeCollections);
     if (pendingSnapshot) return pendingSnapshot;
-    const request = readCollectionsReply().then(normalizeCollections);
+    const request = readCollectionsReply()
+        .then(normalizeCollections)
+        .then((snapshot) => {
+            lastGoodSnapshot = snapshot;
+            writeCachedSnapshot(snapshot);
+            return snapshot;
+        })
+        .catch((error) => {
+            // 重启/重连瞬间实时读失败时，沿用上次成功快照，避免已激活藏品被误显示成未收集。
+            const cached = lastGoodSnapshot || readCachedSnapshot();
+            if (cached) {
+                try {
+                    require('../utils/utils').logWarn('藏品', `实时状态读取失败，沿用上次缓存：${error?.message || error}`);
+                } catch {}
+                return cached;
+            }
+            throw error;
+        });
     pendingSnapshot = request;
     request.finally(() => { if (pendingSnapshot === request) pendingSnapshot = null; }).catch(() => {});
     return request;
@@ -310,6 +355,19 @@ async function getActivationCandidates(): Promise<any[]> {
     return out;
 }
 
+/**
+ * 藏品「评分奖励」自动领取候选（自动化用，只读）：
+ * 已达标（reached）但还没领（!claimed）的档位。评分奖励一次领取会打包所有达标档位，
+ * 所以这里只需判断「有没有可领的」，返回达标档位列表供日志展示；真正领取交给 claimCollectionRewards。
+ * 复用 getCollectionsSnapshot 的快照合并与 fresh 语义：激活藏品后总评分可能上升，这里读到的是最新评分。
+ */
+async function getScoreRewardCandidates(): Promise<any[]> {
+    const snapshot = await getCollectionsSnapshot();
+    return (snapshot?.milestones || [])
+        .filter((row: any) => row.reached === true && row.claimed !== true)
+        .map((row: any) => ({ level: row.level, score: row.score }));
+}
+
 function getMutationCatalog(): any {
     const effects = mutants.filter((row: any) => !row.hide_ui).sort((a: any, b: any) => a.sort - b.sort).map((row: any) => {
         const [action, value] = String(row.actions).split(':').map(Number);
@@ -332,4 +390,4 @@ function getMutationCatalog(): any {
     };
 }
 
-module.exports = { getCollectionsSnapshot, normalizeCollections, getActivationCandidates, getMutationCatalog, prepareCollectionUpgrade, upgradeCollection, claimCollectionRewards, setCollectionDisplay, operateCollections };
+module.exports = { getCollectionsSnapshot, normalizeCollections, getActivationCandidates, getScoreRewardCandidates, getMutationCatalog, prepareCollectionUpgrade, upgradeCollection, claimCollectionRewards, setCollectionDisplay, operateCollections };

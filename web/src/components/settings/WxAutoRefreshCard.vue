@@ -53,7 +53,7 @@ async function save() {
 <template>
   <section class="border border-gray-200 rounded-lg bg-white p-4 space-y-3 dark:border-gray-700 dark:bg-gray-800">
     <h4 class="text-base font-bold">微信自动刷新与掉线重登</h4>
-    <p class="text-xs text-gray-500">当前账号单独保存。微信扫码凭证每 30 分钟保活；启用后定时换 Code，掉线后自动重登。手动停止会取消自动任务。</p>
+    <p class="text-xs text-gray-500">当前账号单独保存。旧格式凭证每 30 分钟保活；应用宝2在线仅自动续期令牌，定时换码间隔对该渠道不生效。启用后掉线等待 5 分钟自动重登，手动停止会取消自动任务。</p>
     <p v-if="!account.currentAccountId" class="text-sm">请先选择账号</p>
     <template v-else>
       <BaseSwitch v-model="enabled" label="启用自动刷新与掉线重登" :disabled="busy || !loaded" />

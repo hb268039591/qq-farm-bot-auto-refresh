@@ -23,6 +23,8 @@ async function loadProto(): Promise<void> {
         getResourcePath('proto', 'animalpb.proto'),
         getResourcePath('proto', 'homesteadpb.proto'),
         getResourcePath('proto', 'ranchpb.proto'),
+        getResourcePath('proto', 'ranchlabpb.proto'),
+        getResourcePath('proto', 'ranchdecorpb.proto'),
         getResourcePath('proto', 'plantpb.proto'),
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
@@ -144,7 +146,7 @@ async function loadProto(): Promise<void> {
     types.PlayerSceneLoginRequest = root.lookupType('gamepb.globalscenepb.PlayerSceneLoginRequest');
     types.PlayerSceneLoginReply = root.lookupType('gamepb.globalscenepb.PlayerSceneLoginReply');
     types.GlobalSceneUnlockNotify = root.lookupType('gamepb.globalscenepb.GlobalSceneUnlockNotify');
-    for (const namespace of ['animalpb', 'homesteadpb', 'ranchpb']) {
+    for (const namespace of ['animalpb', 'homesteadpb', 'ranchpb', 'ranchlabpb', 'ranchdecorpb']) {
         const definitions = root.lookup(`gamepb.${namespace}`) as protobuf.Namespace;
         for (const definition of definitions.nestedArray) {
             if (definition instanceof protobufModule.Type) types[`Ranch${definition.name}`] = definition as protobuf.Type;
@@ -214,6 +216,8 @@ async function loadProto(): Promise<void> {
     types.UnlockItemsReply = root.lookupType('gamepb.itempb.UnlockItemsReply');
     types.PlantRequest = root.lookupType('gamepb.plantpb.PlantRequest');
     types.PlantReply = root.lookupType('gamepb.plantpb.PlantReply');
+    types.CheckCanHelpRequest = root.lookupType('gamepb.plantpb.CheckCanHelpRequest');
+    types.CheckCanHelpReply = root.lookupType('gamepb.plantpb.CheckCanHelpReply');
 
     // 商店
     types.ShopProfilesRequest = root.lookupType('gamepb.shoppb.ShopProfilesRequest');
@@ -381,6 +385,9 @@ async function loadProto(): Promise<void> {
     types.YshfShareRequest = root.lookupType('gamepb.activitypb.YshfShareRequest');
     types.ActivityData = root.lookupType('gamepb.activitypb.ActivityData');
     types.ActivityOperateReply = root.lookupType('gamepb.activitypb.ActivityOperateReply');
+    for (const name of ['ShareRewardArk', 'ShareRewardArkClickParam']) {
+        types[name] = root.lookupType(`gamepb.activitypb.${name}`);
+    }
     types.GetWeatherStatusRequest = root.lookupType('gamepb.weatherpb.GetWeatherStatusRequest');
     types.GetWeatherStatusReply = root.lookupType('gamepb.weatherpb.GetWeatherStatusReply');
     types.GetSeasonInfoRequest = root.lookupType('gamepb.seasonpb.GetSeasonInfoRequest');
@@ -532,6 +539,9 @@ async function loadProto(): Promise<void> {
         'ClaimCloseFriendRewardReply',
         'SetCloseFriendRemarkRequest',
         'SetCloseFriendRemarkReply',
+        'SetCloseFriendPrivilegeSettingRequest',
+        'SetCloseFriendPrivilegeSettingReply',
+        'CloseFriendPrivilegeSetting',
         'MarkCloseFriendApplicationsViewedRequest',
         'MarkCloseFriendApplicationsViewedReply',
         'MarkCloseFriendCandidatesViewedRequest',

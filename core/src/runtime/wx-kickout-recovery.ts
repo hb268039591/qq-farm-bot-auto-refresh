@@ -16,6 +16,14 @@ const {
     isCustomDelayActive,
     isReloginBudgetExhausted,
 } = require('../services/wx-login/reconnect-config');
+const {
+    credentialRemainingMs,
+    isPreflightDue,
+    createPreflightGovernor,
+    nextPreflightDelayMs,
+    shouldRefreshAfterCodeFailure,
+} = require('../services/wx-login/appstore2/keepalive-policy');
+const { classifyProtocolError } = require('../services/wx-login/appstore2/recovery-policy');
 
 const KEEPALIVE_AHEAD_MIN_MS = 35 * 60_000;
 const KEEPALIVE_AHEAD_MAX_MS = 45 * 60_000;
@@ -24,19 +32,30 @@ const KEEPALIVE_MIGRATION_MAX_MS = 8_000;
 const KEEPALIVE_RETRY_BASE_MS = 5 * 60_000;
 const KEEPALIVE_RETRY_MAX_MS = 20 * 60_000;
 const CREDENTIAL_NEAR_EXPIRY_MS = KEEPALIVE_AHEAD_MAX_MS;
+/** login_buffer 阶段 access token 连续被拒达到该次数，视为授权失效并要求重新扫码。 */
+const LOGIN_BUFFER_RESCAN_FAILURES = 3;
 
 interface RecoveryDeps {
     store: any;
     credentialStore: any;
     startWorker: (account: any) => boolean;
     isAccountRunning?: (accountId: string) => boolean;
-    issueCode: (loginBuffer: string, appId: string) => Promise<string>;
+    issueCode: (
+        loginBuffer: string,
+        appId: string,
+        options?: { provider?: string; accountId?: string },
+    ) => Promise<string>;
     refreshLoginBuffer: (credential: any, options?: any) => Promise<any>;
+    refreshOAuthToken?: (credential: any, options?: any) => Promise<any>;
     scheduler?: any;
     log?: (tag: string, msg: string, extra?: any) => void;
     addAccountLog?: (action: string, msg: string, accountId?: string, accountName?: string, extra?: any) => void;
     now?: () => number;
     random?: () => number;
+    /** 合并版按账号统一调度：定时换码可在旧连接仍在线时完成，成功后再重启。 */
+    allowRunningStartupRefresh?: boolean;
+    /** 合并版手动停止账号后同时暂停所有渠道的凭据续期。 */
+    pauseKeepaliveOnStop?: boolean;
 }
 
 interface CodeRefreshResult {
@@ -55,6 +74,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         isAccountRunning,
         issueCode,
         refreshLoginBuffer,
+        refreshOAuthToken,
     } = deps;
     const scheduler = deps.scheduler || createScheduler('wx_kickout_recovery');
     const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
@@ -69,6 +89,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     const codeRefreshInFlight = new Map<string, Promise<CodeRefreshResult>>();
     const credentialLocks = new Map<string, Promise<any>>();
     const keepaliveFailures = new Map<string, number>();
+    const loginBufferRejections = new Map<string, number>();
+    const preflightGovernor = createPreflightGovernor(now);
+    let shutdownRequested = false;
+    let shutdownEpoch = 0;
     // 关闭开关时递增，用于取消已经发出网络请求的自动连回；不复用 generation，
     // 以免影响不受开关限制的「启动前换 Code」。
     let reloginEpoch = 0;
@@ -161,6 +185,32 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     function clearRelogin(accountId: string): void {
         scheduler.clear(reloginTaskName(accountId));
         pending.delete(keyOf(accountId));
+        loginBufferRejections.delete(keyOf(accountId));
+    }
+
+    /** 记录一次 login_buffer 阶段 access token 拒绝；连回成功或手动操作时清零。 */
+    function noteLoginBufferRejection(accountId: string, error: unknown): boolean {
+        const key = keyOf(accountId);
+        // 同一次尝试里后续换 Code 的网络波动不能抹掉前面已记录的 -101。
+        if (classifyProtocolError(error).kind !== 'access_rejected' || !isLoginBufferStageError(error)) return false;
+        const count = (loginBufferRejections.get(key) || 0) + 1;
+        if (count < LOGIN_BUFFER_RESCAN_FAILURES) {
+            loginBufferRejections.set(key, count);
+            return false;
+        }
+        loginBufferRejections.delete(key);
+        return true;
+    }
+
+    /** 回退分支已判定升级时直接沿用结果，避免同一次失败被计两次数。 */
+    function loginBufferRescanRequired(error: unknown): boolean {
+        return (error as any)?.wxRescanRequired === true;
+    }
+
+    function logLoginBufferRescan(accountId: string, accountName: string, reason: string, provider: string): void {
+        safeLog('错误', `账号 ${accountName} 连续 ${LOGIN_BUFFER_RESCAN_FAILURES} 次换取登录票据被拒（-101），已停止自动连回，请在面板重新扫码`, {
+            accountId, accountName, reason, provider,
+        });
     }
 
     function blockCredential(accountId: string, accountName = ''): void {
@@ -169,6 +219,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         scheduler.clear(reloginTaskName(key));
         scheduler.clear(keepaliveTaskName(key));
         pending.delete(key);
+        loginBufferRejections.delete(key);
         bumpGeneration(key);
         safeAccountLog('wx_credential_blocked', '微信授权已明确失效，请重新扫码后再启用自动连回', key, accountName);
     }
@@ -210,10 +261,14 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             if (!original || !original.loginBuffer || !original.refreshToken) {
                 throw new Error('缺少微信刷新凭证（refreshtoken），请重新扫码登录');
             }
+            const strictPersistence = String(original.provider || '') === 'appstore2';
             let lastFingerprint = String(original.fingerprint || '');
             const persistCheckpoint = (checkpoint: any): void => {
                 const current = credentialStore.get(key);
-                if (!current || String(current.fingerprint || '') !== lastFingerprint) return;
+                if (!current || String(current.fingerprint || '') !== lastFingerprint) {
+                    if (strictPersistence) throw new Error('微信续期凭据在刷新期间已变化，已放弃写入');
+                    return;
+                }
                 const patch: any = {
                     openid: checkpoint.openid,
                     refreshToken: checkpoint.refreshToken,
@@ -227,11 +282,16 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                     patch.loginBuffer = checkpoint.loginBuffer;
                 }
                 const updated = credentialStore.update(key, patch);
-                if (updated) lastFingerprint = String(updated.fingerprint || '');
+                if (updated) {
+                    lastFingerprint = String(updated.fingerprint || '');
+                } else if (strictPersistence) {
+                    throw new Error('微信续期凭据保存失败');
+                }
             };
             let result: any;
             try {
                 result = await refreshLoginBuffer(original, {
+                    now: () => now(),
                     shouldContinue: stillCurrent,
                     onCredentialsRefreshed: async (checkpoint: any) => { persistCheckpoint(checkpoint); },
                 });
@@ -241,7 +301,17 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             }
             if (!stillCurrent()) return null;
             persistCheckpoint(result);
-            return credentialStore.get(key);
+            const latest = credentialStore.get(key);
+            if (
+                strictPersistence
+                && (!latest
+                    || latest.refreshToken !== result.refreshToken
+                    || latest.accessToken !== result.accessToken
+                    || latest.loginBuffer !== result.loginBuffer)
+            ) {
+                throw new Error('微信续期凭据缓存未更新');
+            }
+            return latest;
         });
     }
 
@@ -254,23 +324,241 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         try {
             return await refreshCredentialRecord(accountId, expectedGeneration, stillCurrent);
         } catch (error: any) {
-            const message = error?.message || error;
-            if (error?.rotatedCredential && isLoginBufferStageError(message) && !isDefinitiveWxCredentialError(message)) {
+            if (error?.rotatedCredential && isLoginBufferStageError(error) && !isDefinitiveWxCredentialError(error)) {
+                if (noteLoginBufferRejection(accountId, error)) {
+                    error.wxRescanRequired = true;
+                    throw error;
+                }
                 return credentialStore.get(keyOf(accountId));
             }
             throw error;
         }
     }
 
-    /** 长凭据保活独立于自动连回开关：启动前换 Code 仍依赖有效 refresh token。 */
-    function armKeepalive(accountId: string, mode: 'normal' | 'retry' = 'normal'): boolean {
+    function isAppstore2Record(record: any): boolean {
+        return String(record?.provider || '') === 'appstore2';
+    }
+
+    function isAccountRunningForRecovery(accountId: string): boolean {
+        if (typeof isAccountRunning !== 'function') return false;
+        try {
+            return !!isAccountRunning(accountId);
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * 新渠道只对正在运行、或有自动启动意图的账号保留预检定时器；
+     * 手动停止与删除后清理，手动启动会显式 force 重新进入。
+     */
+    function isAppstore2AccountActive(accountId: string): boolean {
+        if (isAccountRunningForRecovery(accountId)) return true;
+        return findAccount(accountId)?.autoStart === true;
+    }
+
+    /** 应用宝2预检任务：只滚 OAuth token，绝不换 loginBuffer、申请 Code 或重启 Worker。 */
+    async function runAppstore2Preflight(
+        accountId: string,
+        expectedGeneration: number,
+        epoch: number,
+    ): Promise<'success' | 'failed' | 'blocked' | 'skipped'> {
+        const key = keyOf(accountId);
+        return withCredentialLock(key, async () => {
+            const stillCurrent = () => !shutdownRequested && shutdownEpoch === epoch && isCurrent(key, expectedGeneration);
+            if (!stillCurrent()) return 'skipped';
+            let record: any;
+            try {
+                record = credentialStore.get(key);
+            } catch (error: any) {
+                preflightGovernor.recordFailure(key, error, now(), undefined);
+                const account = findAccount(key);
+                safeAccountLog('auto_code_preflight_failed', `应用宝2自动续期失败：${sanitizeWxCredentialError(error)}`, key, account?.name || '', {
+                    reason: 'preflight', provider: 'appstore2',
+                });
+                return 'failed';
+            }
+            if (
+                !record
+                || !isAppstore2Record(record)
+                || !record.loginBuffer
+                || !record.refreshToken
+                || isBlocked(key)
+            ) return 'skipped';
+            const attemptedAt = now();
+            if (!isPreflightDue(record, attemptedAt)) return 'skipped';
+            if (!preflightGovernor.canAttempt(key, attemptedAt)) return 'skipped';
+            preflightGovernor.recordAttempt(key, attemptedAt);
+            let lastFingerprint = String(record.fingerprint || '');
+            const persistCheckpoint = (checkpoint: any): void => {
+                const current = credentialStore.get(key);
+                if (!current || String(current.fingerprint || '') !== lastFingerprint) {
+                    throw new Error('微信续期凭据在刷新期间已变化，已放弃写入');
+                }
+                if (isBlocked(key)) throw new Error('微信授权已阻断，停止写入续期结果');
+                const patch: any = {
+                    openid: checkpoint.openid,
+                    refreshToken: checkpoint.refreshToken,
+                    accessToken: checkpoint.accessToken,
+                    loginType: checkpoint.loginType,
+                    expiresAt: checkpoint.expiresAt,
+                    expiresIn: checkpoint.expiresIn,
+                    observedAt: checkpoint.observedAt,
+                };
+                const updated = credentialStore.update(key, patch);
+                if (!updated) throw new Error('微信续期凭据保存失败');
+                lastFingerprint = String(updated.fingerprint || '');
+            };
+            try {
+                if (typeof refreshOAuthToken !== 'function') {
+                    throw new TypeError('应用宝2渠道缺少只滚动令牌能力');
+                }
+                const result = await refreshOAuthToken(record, {
+                    now: () => now(),
+                    shouldContinue: stillCurrent,
+                    onCredentialsRefreshed: (checkpoint: any) => { persistCheckpoint(checkpoint); },
+                });
+                if (!stillCurrent()) return 'skipped';
+                if (!result) throw new Error('微信凭证刷新未返回结果');
+                const matches = (latest: any): boolean => !!latest
+                    && latest.refreshToken === result.refreshToken
+                    && latest.accessToken === result.accessToken
+                    && Number(latest.expiresAt) === Number(result.expiresAt)
+                    && Number(latest.observedAt) === Number(result.observedAt);
+                let current = credentialStore.get(key);
+                if (!matches(current)) {
+                    persistCheckpoint(result);
+                    current = credentialStore.get(key);
+                }
+                if (!matches(current)) throw new Error('微信续期凭据缓存未更新');
+                const saved = credentialStore.update(key, { lastSuccessAt: now() });
+                if (!saved) throw new Error('微信续期成功状态保存失败');
+                const verified = credentialStore.get(key);
+                if (!matches(verified)) throw new Error('微信续期凭据缓存未更新');
+                preflightGovernor.recordSuccess(key, now());
+                const account = findAccount(key);
+                const accountName = account?.name || '';
+                const message = `账号 ${accountName} 应用宝2授权已续期（仅滚动令牌，连接保持不变）`;
+                safeAccountLog('auto_code_preflight', message, key, accountName, {
+                    reason: 'preflight', provider: 'appstore2', expiresAt: verified.expiresAt,
+                });
+                safeLog('系统', message, { accountId: key, accountName, reason: 'preflight', provider: 'appstore2' });
+                return 'success';
+            } catch (error: any) {
+                if (!stillCurrent()) return 'skipped';
+                try {
+                    if (error?.rotatedCredential) persistCheckpoint(error.rotatedCredential);
+                } catch {}
+                const info = classifyProtocolError(error);
+                let latest = record;
+                try { latest = credentialStore.get(key) || record; } catch {}
+                preflightGovernor.recordFailure(key, error, now(), credentialRemainingMs(latest, now()));
+                const snapshot = preflightGovernor.snapshot(key, now());
+                const account = findAccount(key);
+                const accountName = account?.name || '';
+                const message = sanitizeWxCredentialError(error);
+                if (info.definitive) {
+                    blockCredential(key, accountName);
+                    safeAccountLog('auto_code_preflight_failed', `应用宝2自动续期失败：${message}`, key, accountName, {
+                        reason: 'preflight', provider: 'appstore2', kind: info.kind, needsRescan: true,
+                        failures: snapshot.failures, failuresToday: snapshot.failuresToday,
+                    });
+                    safeLog('错误', `账号 ${accountName} 应用宝2授权已明确失效，已停止自动续期，请重新扫码`, {
+                        accountId: key, accountName, reason: 'preflight', provider: 'appstore2', kind: info.kind,
+                    });
+                    return 'blocked';
+                }
+                safeAccountLog('auto_code_preflight_failed', `应用宝2自动续期失败：${message}`, key, accountName, {
+                    reason: 'preflight', provider: 'appstore2', kind: info.kind,
+                    failures: snapshot.failures, failuresToday: snapshot.failuresToday,
+                });
+                safeLog('错误', `账号 ${accountName} 应用宝2授权续期失败：${message}`, {
+                    accountId: key, accountName, reason: 'preflight', provider: 'appstore2', kind: info.kind,
+                });
+                return 'failed';
+            }
+        });
+    }
+
+    /** 应用宝2的每分钟预检排程；同一账号只保留 wx_keepalive_<id> 一个句柄。 */
+    function armAppstore2Preflight(accountId: string, force = false): boolean {
         const key = keyOf(accountId);
         const taskName = keepaliveTaskName(key);
         scheduler.clear(taskName);
-        if (isBlocked(key)) return false;
+        if (shutdownRequested || isBlocked(key)) return false;
+        let record: any;
+        try { record = credentialStore.get(key); } catch { return false; }
+        if (!record || !isAppstore2Record(record) || !record.loginBuffer || !record.refreshToken) return false;
+        if (!force && !isAppstore2AccountActive(key)) return false;
+        const expectedGeneration = generation(key);
+        const epoch = shutdownEpoch;
+        const delayMs = nextPreflightDelayMs(preflightGovernor.snapshot(key, now()), now());
+        const handle = scheduler.setTimeoutTask(taskName, delayMs, async () => {
+            if (shutdownRequested || shutdownEpoch !== epoch || !isCurrent(key, expectedGeneration)) return;
+            if (isBlocked(key)) {
+                scheduler.clear(taskName);
+                return;
+            }
+            let current: any;
+            try {
+                current = credentialStore.get(key);
+            } catch (error: any) {
+                preflightGovernor.recordFailure(key, error, now(), undefined);
+                const account = findAccount(key);
+                safeAccountLog('auto_code_preflight_failed', `应用宝2自动续期失败：${sanitizeWxCredentialError(error)}`, key, account?.name || '', {
+                    reason: 'preflight', provider: 'appstore2',
+                });
+                return;
+            }
+            if (!current || !isAppstore2Record(current) || !current.loginBuffer || !current.refreshToken) return;
+            if (!isAppstore2AccountActive(key)) return;
+            if (!isAccountRunningForRecovery(key)) {
+                armAppstore2Preflight(key);
+                return;
+            }
+            const checkNow = now();
+            if (!isPreflightDue(current, checkNow) || codeRefreshInFlight.has(key) || !preflightGovernor.canAttempt(key, checkNow)) {
+                armAppstore2Preflight(key);
+                return;
+            }
+            let outcome: 'success' | 'failed' | 'blocked' | 'skipped';
+            try {
+                outcome = await runAppstore2Preflight(key, expectedGeneration, epoch);
+            } catch (error: any) {
+                if (shutdownRequested || shutdownEpoch !== epoch || !isCurrent(key, expectedGeneration)) return;
+                preflightGovernor.recordFailure(key, error, now(), credentialRemainingMs(current, now()));
+                const account = findAccount(key);
+                const accountName = account?.name || '';
+                const message = sanitizeWxCredentialError(error);
+                safeAccountLog('auto_code_preflight_failed', `应用宝2自动续期失败：${message}`, key, accountName, {
+                    reason: 'preflight', provider: 'appstore2',
+                });
+                safeLog('错误', `账号 ${accountName} 应用宝2授权续期失败：${message}`, {
+                    accountId: key, accountName, reason: 'preflight', provider: 'appstore2',
+                });
+                outcome = 'failed';
+            }
+            if (shutdownRequested || shutdownEpoch !== epoch || !isCurrent(key, expectedGeneration)) return;
+            if (outcome === 'blocked' || isBlocked(key)) return;
+            armAppstore2Preflight(key);
+        });
+        if (handle && typeof handle.unref === 'function') handle.unref();
+        return true;
+    }
+
+    /**
+     * 长凭据保活独立于自动连回开关：启动前换 Code 仍依赖有效 refresh token。
+     * 外层按 provider 分派：应用宝2走新预检，旧应用宝保持原有定时/重试/刷新路径。
+     */
+    function armKeepalive(accountId: string, mode: 'normal' | 'retry' = 'normal', force = false): boolean {
+        const key = keyOf(accountId);
+        const taskName = keepaliveTaskName(key);
+        scheduler.clear(taskName);
+        if (shutdownRequested || isBlocked(key)) return false;
         let record: any;
         try { record = credentialStore.get(key); } catch { return false; }
         if (!record || !record.loginBuffer || !record.refreshToken) return false;
+        if (isAppstore2Record(record)) return armAppstore2Preflight(key, force);
         const expectedGeneration = generation(key);
         const stillCurrent = () => isCurrent(key, expectedGeneration);
         const delayMs = keepaliveDelayMs({ ...record, accountId: key }, mode);
@@ -285,7 +573,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             } catch (error: any) {
                 if (!stillCurrent()) return;
                 const message = sanitizeWxCredentialError(error);
-                if (isDefinitiveWxCredentialError(error?.message || error)) {
+                if (isDefinitiveWxCredentialError(error)) {
                     const account = findAccount(key);
                     blockCredential(key, account?.name || '');
                     return;
@@ -305,6 +593,126 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         return minutes >= 60 ? `${Math.round((minutes / 60) * 10) / 10} 小时` : `${minutes} 分钟`;
     }
 
+    /**
+     * 应用宝2掉线/启动前换 Code：
+     * 1. 先直接用保存的 loginBuffer 走新原生协议，账号名下发 accountId（零 OAuth 调用）；
+     * 2. 仅 ManualAuth/ticket 被拒或未返回 Code 时，才完整滚动 token 并取新 buffer；
+     * 3. 成功后沿用本项目 wxKickoutRelogin 的预算并启动 Worker；旧路径不进入这里。
+     */
+    async function runAppstore2CodeRefresh(
+        account: any,
+        initialRecord: any,
+        reason: string,
+        mode: CodeRefreshMode,
+        epoch: number,
+        expectedGeneration: number,
+        recovery: { date: string; attempts: number; failures: number } | null,
+        outerStillCurrent: () => boolean,
+    ): Promise<CodeRefreshResult> {
+        const key = keyOf(account.id);
+        const failed: CodeRefreshResult = { ok: false, account: null, started: false };
+        const stillCurrent = () => !shutdownRequested && outerStillCurrent();
+        const issue = (loginBuffer: string): Promise<string> => issueCode(
+            loginBuffer,
+            TARGET_APP_ID,
+            { provider: 'appstore2', accountId: key },
+        );
+        try {
+            if (!stillCurrent()) return failed;
+            let record: any;
+            try { record = credentialStore.get(key) || initialRecord; } catch { record = initialRecord; }
+            if (!isAppstore2Record(record) || !record.loginBuffer) return failed;
+            let code = '';
+            try {
+                code = String(await issue(record.loginBuffer) || '').trim();
+                if (!code) throw new Error('服务端未返回 Code');
+                if (!stillCurrent()) return failed;
+            } catch (bufferError: any) {
+                if (!stillCurrent()) return failed;
+                if (!shouldRefreshAfterCodeFailure(bufferError, !!String(record.refreshToken || '').trim())) {
+                    throw bufferError;
+                }
+                // 完整刷新内部先等待 token 检查点落盘，再请求新 buffer；成功后重新读取最新凭据。
+                const latest = await refreshCredentialRecord(key, expectedGeneration, stillCurrent);
+                if (!stillCurrent()) return failed;
+                if (latest) record = latest;
+                else {
+                    try { record = credentialStore.get(key); } catch { record = null; }
+                }
+                if (!isAppstore2Record(record) || !record.loginBuffer) {
+                    throw new Error('应用宝2刷新后缺少 loginBuffer');
+                }
+                code = String(await issue(record.loginBuffer) || '').trim();
+                if (!stillCurrent()) return failed;
+                if (!code) throw new Error('服务端未返回 Code');
+            }
+            if (!stillCurrent()) return failed;
+            // 一次性 Code 绝不重放；拿到与旧值相同的 Code 不能启动 Worker。
+            if (code === String(account.code || '')) throw new Error('微信返回的 Code 与一次性旧 Code 相同');
+            store.addOrUpdateAccount({ id: key, code, autoStart: true });
+            const persisted = findAccount(key);
+            if (!persisted || String(persisted.code || '') !== code) throw new Error('账号 Code 保存失败');
+            const metadata = credentialStore.update(key, { lastSuccessAt: now() });
+            if (!metadata) throw new Error('微信凭据成功状态保存失败');
+            armKeepalive(key, 'normal');
+            if (mode === 'relogin') {
+                if (typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
+                if (!stillCurrent()) return failed;
+                const started = startWorker(persisted);
+                if (started === false) throw new Error('账号启动被拒绝');
+                if (recovery) recovery.failures = 0;
+                keepaliveFailures.delete(key);
+                clearRelogin(key);
+                safeAccountLog('auto_relogin', `自动换取新 Code 并重新连接成功: ${account.name}`, key, account.name, { reason, provider: 'appstore2' });
+                safeLog('系统', `账号 ${account.name} 已自动连回`, { accountId: key, accountName: account.name, reason, provider: 'appstore2' });
+                return { ok: true, account: persisted, started: true };
+            }
+            safeAccountLog('startup_code_refresh', `启动前已自动换取新 Code: ${account.name}`, key, account.name, { provider: 'appstore2' });
+            return { ok: true, account: persisted, started: false };
+        } catch (error: any) {
+            const info = classifyProtocolError(error);
+            const message = sanitizeWxCredentialError(error);
+            const escalated = loginBufferRescanRequired(error) || noteLoginBufferRejection(key, error);
+            if (mode === 'relogin') {
+                if (!isReloginCurrent(epoch)) return failed;
+                if (info.definitive || escalated) {
+                    blockCredential(key, account.name);
+                    safeAccountLog('auto_relogin_blocked', '应用宝2授权已明确失效，请重新扫码后再继续自动连回', key, account.name, {
+                        reason, provider: 'appstore2', kind: info.kind,
+                    });
+                    if (escalated) logLoginBufferRescan(key, account.name, reason, 'appstore2');
+                    return failed;
+                }
+                if (!stillCurrent()) return failed;
+                if (recovery) recovery.failures += 1;
+                safeAccountLog('auto_relogin_failed', `自动连回失败: ${message}`, key, account.name, {
+                    reason, attempt: recovery?.attempts || 0, failures: recovery?.failures || 0,
+                    provider: 'appstore2', kind: info.kind,
+                });
+                safeLog('错误', `账号 ${account.name} 自动连回失败: ${message}`, {
+                    accountId: key, accountName: account.name, reason, provider: 'appstore2',
+                });
+                const cfg = getConfig();
+                if (recovery && isReloginBudgetExhausted(cfg, recovery)) {
+                    safeAccountLog('auto_relogin_blocked', '自动连回已达每日上限或连续失败熔断，请检查网络或重新扫码', key, account.name, {
+                        reason, attempts: recovery.attempts, failures: recovery.failures,
+                        dailyLimit: cfg.dailyLimit, provider: 'appstore2',
+                    });
+                }
+                return failed;
+            }
+            if (info.definitive || escalated) blockCredential(key, account.name);
+            safeAccountLog('startup_code_refresh_failed', `启动前自动换 Code 失败: ${message}`, key, account.name, {
+                provider: 'appstore2', kind: info.kind,
+            });
+            if (escalated) logLoginBufferRescan(key, account.name, reason, 'appstore2');
+            safeLog('错误', `账号 ${account.name} 启动前自动换 Code 失败: ${message}`, {
+                accountId: key, accountName: account.name, provider: 'appstore2',
+            });
+            return failed;
+        }
+    }
+
     async function runCodeRefresh(accountId: string, reason: string, mode: CodeRefreshMode): Promise<CodeRefreshResult> {
         const key = keyOf(accountId);
         const failed: CodeRefreshResult = { ok: false, account: null, started: false };
@@ -313,7 +721,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (mode === 'relogin' && !cfg.enabled) return failed;
         const account = findAccount(key);
         if (!account || !isWxPlatform(account.platform)) return failed;
-        if (typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
+        if (!(mode === 'startup' && deps.allowRunningStartupRefresh)
+            && typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
         let record: any;
         try { record = credentialStore.get(key); } catch { return failed; }
         if (!record || !record.loginBuffer || isBlocked(key)) return failed;
@@ -324,10 +733,23 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (recovery && isReloginBudgetExhausted(cfg, recovery)) {
             safeAccountLog('auto_relogin_blocked', '自动连回已达每日上限或连续失败熔断，请检查网络或重新扫码', key, account.name, {
                 reason, attempts: recovery.attempts, failures: recovery.failures, dailyLimit: cfg.dailyLimit,
+                provider: String(record.provider || 'appstore'),
             });
             return failed;
         }
         if (recovery) recovery.attempts += 1;
+        if (isAppstore2Record(record)) {
+            return runAppstore2CodeRefresh(
+                account,
+                record,
+                reason,
+                mode,
+                epoch,
+                expectedGeneration,
+                recovery,
+                stillCurrent,
+            );
+        }
         let refreshed = false;
         try {
             const nearExpiry = !record.expiresAt || Number(record.expiresAt) <= now() + CREDENTIAL_NEAR_EXPIRY_MS;
@@ -375,12 +797,14 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             return { ok: true, account: persisted, started: false };
         } catch (error: any) {
             const message = sanitizeWxCredentialError(error);
+            const escalated = loginBufferRescanRequired(error) || noteLoginBufferRejection(key, error);
             if (mode === 'relogin') {
                 // 开关关闭导致的取消不是失败，不应误记失败次数或阻断凭据。
                 if (!isReloginCurrent(epoch)) return failed;
-                if (isDefinitiveWxCredentialError(error?.message || error)) {
+                if (isDefinitiveWxCredentialError(error) || escalated) {
                     blockCredential(key, account.name);
                     safeAccountLog('auto_relogin_blocked', '微信授权已明确失效，请重新扫码后再继续自动连回', key, account.name, { reason });
+                    if (escalated) logLoginBufferRescan(key, account.name, reason, String(record?.provider || 'appstore'));
                     return failed;
                 }
                 if (!stillCurrent()) return failed;
@@ -396,10 +820,11 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 }
                 return failed;
             }
-            if (isDefinitiveWxCredentialError(error?.message || error)) {
+            if (isDefinitiveWxCredentialError(error) || escalated) {
                 blockCredential(key, account.name);
             }
             safeAccountLog('startup_code_refresh_failed', `启动前自动换 Code 失败: ${message}`, key, account.name);
+            if (escalated) logLoginBufferRescan(key, account.name, reason, String(record?.provider || 'appstore'));
             safeLog('错误', `账号 ${account.name} 启动前自动换 Code 失败: ${message}`, {
                 accountId: key,
                 accountName: account.name,
@@ -457,6 +882,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (isReloginBudgetExhausted(cfg, recovery)) {
             safeAccountLog('auto_relogin_blocked', '自动连回已达每日上限或连续失败熔断，请检查网络或重新扫码', key, account.name, {
                 reason, attempts: recovery.attempts, failures: recovery.failures, dailyLimit: cfg.dailyLimit,
+                provider: String(record.provider || 'appstore'),
             });
             return false;
         }
@@ -508,6 +934,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         clearRelogin(key);
         scheduler.clear(keepaliveTaskName(key));
         keepaliveFailures.delete(key);
+        preflightGovernor.resetAccount(key);
         recoveryState.delete(key);
         try { credentialStore.clearBlocked(key); } catch {}
         armKeepalive(key, 'normal');
@@ -520,14 +947,22 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         const key = keyOf(accountId);
         bumpGeneration(key);
         clearRelogin(key);
-        armKeepalive(key, 'normal');
+        // 手动启动时账号的 autoStart 可能尚未落盘；force 仅对应用宝2生效，确保新预检进入。
+        armKeepalive(key, 'normal', true);
     }
 
     function onManualStop(accountId: string): void {
         const key = keyOf(accountId);
         bumpGeneration(key);
         clearRelogin(key);
-        // 手动停止只取消自动连回排程；长凭据仍需续期，否则长期停用后只能重新扫码。
+        let record: any = null;
+        try { record = credentialStore.get(key); } catch {}
+        if (deps.pauseKeepaliveOnStop || isAppstore2Record(record)) {
+            // 应用宝2只对运行中/自动启动账号预检；手动停止后退出，下次手动启动再 force 进入。
+            scheduler.clear(keepaliveTaskName(key));
+            return;
+        }
+        // 旧应用宝保持原约定：手动停止只取消自动连回排程，长凭据仍需续期。
         armKeepalive(key, 'normal');
     }
 
@@ -537,6 +972,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         clearRelogin(key);
         scheduler.clear(keepaliveTaskName(key));
         keepaliveFailures.delete(key);
+        preflightGovernor.resetAccount(key);
         recoveryState.delete(key);
         try { credentialStore.delete(key); } catch {}
     }
@@ -563,16 +999,18 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     function rescheduleAll(): number {
-        if (!getConfig().enabled) {
-            cancelReloginTasks();
-            return 0;
-        }
+        const reloginEnabled = getConfig().enabled;
+        if (!reloginEnabled) cancelReloginTasks();
         let count = 0;
         let ids: string[] = [];
         try { ids = credentialStore.listAccountIds(); } catch { return 0; }
         for (const id of ids) {
             const account = findAccount(id);
             if (!account || !isWxPlatform(account.platform) || isBlocked(id)) continue;
+            // 旧应用宝保持原行为：关闭连回时不重新排程；应用宝2预检常开，不受连回开关影响。
+            let record: any = null;
+            try { record = credentialStore.get(id); } catch {}
+            if (!reloginEnabled && !isAppstore2Record(record)) continue;
             if (armKeepalive(id, 'normal')) count += 1;
         }
         return count;
@@ -604,8 +1042,12 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     function shutdown(): void {
+        shutdownRequested = true;
+        shutdownEpoch += 1;
         cancelReloginTasks();
         for (const id of allTrackedIds()) scheduler.clear(keepaliveTaskName(id));
+        keepaliveFailures.clear();
+        preflightGovernor.reset();
     }
 
     return {

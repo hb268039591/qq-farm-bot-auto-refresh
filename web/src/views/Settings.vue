@@ -9,6 +9,7 @@ import AccountFeatureSettings from '@/components/settings/AccountFeatureSettings
 import AccountSettingsTab from '@/components/settings/AccountSettingsTab.vue'
 import OfflineReminderCard from '@/components/settings/OfflineReminderCard.vue'
 import WxAutoRefreshCard from '@/components/settings/WxAutoRefreshCard.vue'
+import PasswordSettingsCard from '@/components/settings/PasswordSettingsCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import SegmentedTabs from '@/components/ui/SegmentedTabs.vue'
 import { useAccountSettings } from '@/composables/settings/useAccountSettings'
@@ -412,6 +413,8 @@ onMounted(async () => {
             :system-config-saving="systemConfigSaving"
             @reset-system="handleResetSystemConfig"
           />
+
+          <PasswordSettingsCard />
         </div>
       </div>
     </div>

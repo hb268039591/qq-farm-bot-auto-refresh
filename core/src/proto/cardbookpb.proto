@@ -164,12 +164,13 @@ message ClearNewCardsReply {
 }
 
 // ——— 图鉴进度奖励（CardBookService.ClaimBookProgressReward）———
-// 2026-12-15 抓包（gate-obt 15:06/15:08）：点「四川图鉴进度」的 200 点券档后发出。
-// 协议形状与同源客户端逆向一致：reward = 档位门槛（5/10/20/30/40），book = 图册 id（1）。
-// 回包下发领到的道具与已领取档位列表；album.claimed 是筛选后的 u32 列表。
+// 2026-12-18 最新抓包（3333.har）：进度 12/40 时点第 2 档，官方客户端请求体解密后
+// 仍是 `08 00 10 01`（field1=0、field2=1），回包 album.claimed=[1,2]。
+// 服务端按当前可领进度发放下一档，field1 不是档位序号；claimed 存的是档位序号列表。
+// proto3 编码会省略默认值，所以请求体在 travel.ts 里按字节拼。
 message ClaimBookProgressRewardRequest {
-    int64 reward = 1;
-    int32 book = 2;
+    int64 field_1 = 1;  // 抓包固定 0
+    int32 field_2 = 2;  // 抓包固定 1
 }
 
 message ClaimBookProgressRewardReply {

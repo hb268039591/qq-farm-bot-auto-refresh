@@ -1,5 +1,6 @@
 import type { NotificationTypes } from '../config/notification-types';
 import type { RanchAutomationConfig } from '../config/ranch-automation';
+import type { MysteryShopBuyType, MysteryShopSeedTier } from '../config/mystery-shop-policy';
 export {};
 export type PlantingStrategy =
   | 'preferred'
@@ -9,11 +10,12 @@ export type PlantingStrategy =
   | 'max_profit'
   | 'max_fert_profit'
   | 'bag_priority'
+  | 'bag_smart'
   | 'task_priority';
 
-// 任务作物优先只决定"先种任务需要的种子"，后续补种仍走第二优先策略，
-// 因此它本身不能作为背包优先的回退项。
-export type BagSeedFallbackStrategy = Exclude<PlantingStrategy, 'bag_priority' | 'task_priority'>;
+// 任务作物优先只决定"先种任务需要的种子"，后续补种仍走第二优先策略；
+// bag_smart 自带“背包与商店比较、剩余回退 max_exp”逻辑，同样不能作为第二优先回退项。
+export type BagSeedFallbackStrategy = Exclude<PlantingStrategy, 'bag_priority' | 'bag_smart' | 'task_priority'>;
 
 export type FertilizerMode = 'both' | 'normal' | 'organic' | 'smart' | 'none' | 'normal_ripen' | 'organic_ripen';
 
@@ -32,20 +34,28 @@ export interface AutomationConfig extends RanchAutomationConfig {
   friend_help: boolean;
   friend_bad: boolean;
   friend_help_protect_dog_ignore_exp_limit: boolean;
+  /** 密友关系等级 >= 4 且对方未关闭权限时，巡查好友顺带帮收成熟作物 */
+  friend_close_help_harvest: boolean;
+  /** 密友关系等级 >= 4 且对方未关闭权限时，巡查好友用自己背包种子帮种空地 */
+  friend_close_help_plant: boolean;
   task: boolean;
   fertilizer_gift: boolean;
+  /** 每日自动打开同气连枝礼包（101351，农场侧）。 */
+  open_companion_gift: boolean;
   fertilizer_buy_organic: boolean;
   fertilizer_buy_normal: boolean;
   mystery_shop_auto_buy: boolean;
+  mystery_shop_buy_types: MysteryShopBuyType[];
+  mystery_shop_seed_tiers: MysteryShopSeedTier[];
+  mystery_shop_seed_ids: number[];
   mystery_shop_allow_gold: boolean;
   mystery_shop_allow_coupon: boolean;
   mystery_shop_allow_gold_bean: boolean;
-  mystery_shop_allow_diamond: boolean;
   mystery_shop_arrival_notify: boolean;
   mystery_shop_purchase_notify: boolean;
   rare_shop_auto_refresh: boolean;
   rare_shop_allow_gold: boolean;
-  rare_shop_allow_diamond: boolean;
+  rare_shop_only_locked_mutant_illustrated: boolean;
   rare_shop_purchase_notify: boolean;
   /**
    * 好友互动自动化（密友玩法）：对选定好友放农场级互动道具、领取密友互动与等级的奖励。
@@ -99,6 +109,8 @@ export interface AutomationConfig extends RanchAutomationConfig {
   travel_auto_claim_book_progress: boolean;
   /** 自动激活文创藏品（0→1 星，只激活不升星） */
   travel_auto_activate_collection: boolean;
+  /** 藏品总评分达标后自动领取对应档位的评分奖励（一次打包领取所有达标档） */
+  travel_auto_claim_collection_score: boolean;
   /** 自动邀请同游：只在出发后 60 分钟窗口内、且只邀请白名单里的好友 */
   travel_auto_invite: boolean;
   /** 自动接受同游邀请：只接受白名单里的好友，自己已在旅行中时不接受 */
@@ -114,6 +126,20 @@ export interface AutomationConfig extends RanchAutomationConfig {
    */
   skip_auto_social_cleanup: boolean;
   show_manual_fertilizer: boolean;
+  /** 宠物看护：看护时长不足目标天数时自动买狗粮并喂食 */
+  pet_auto_feed: boolean;
+  /** 目标看护天数（1~30，默认 3） */
+  pet_auto_feed_target_days: number;
+  /** 允许自动用点券买狗粮（默认关闭，钻石永不自动花） */
+  pet_auto_feed_use_coupon: boolean;
+  /** 琼酿换万金：每日自动领取黑布林种子 */
+  qingmei_auto_claim_seed: boolean;
+  /** 琼酿换万金：自动酿造并分享出售 */
+  qingmei_auto_brew_sell: boolean;
+  /** 琼酿换万金：自动用点券购买特惠商城的每日限购黑布林礼包（默认关闭） */
+  qingmei_auto_buy_coupon: boolean;
+  /** 琼酿换万金：自动用钻石购买特惠商城的永久限购黑布林礼包（默认关闭） */
+  qingmei_auto_buy_diamond: boolean;
 }
 
 export interface IntervalConfig {

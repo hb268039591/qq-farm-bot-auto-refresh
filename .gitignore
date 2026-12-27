@@ -78,3 +78,4 @@ core/client.js
 /packages/*/dist/
 .turbo/
 /dist/
+/.local-appdata/

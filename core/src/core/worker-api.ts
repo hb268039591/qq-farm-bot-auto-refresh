@@ -7,6 +7,7 @@ export {};
  * 个人页、宠物页打开就要等几十秒。真正需要互斥的写操作在各自服务内已自行加锁。
  */
 const READ_ONLY_PANEL_METHODS: ReadonlySet<string> = new Set([
+    'rawProto',
     'getSchedulers',
     'getAnalytics',
     'getLands',
@@ -25,6 +26,7 @@ const READ_ONLY_PANEL_METHODS: ReadonlySet<string> = new Set([
     'getDiamondBalance',
     'getDogSkillGiftStatus',
     'getPetInfo',
+    'getPetPurchaseOffers',
     'getPetProtectLogs',
     'getDailyGiftOverview',
     'getRanchState',
@@ -40,6 +42,7 @@ const READ_ONLY_PANEL_METHODS: ReadonlySet<string> = new Set([
     'getCurrentWeatherActivity',
     'getCurrentQingMeiActivity',
     'getCurrentYishuHuanfuActivity',
+    'getWinterWishActivity',
     'getPetDiary',
     'getPetDiaryRecords',
     'getPetDiaryFriend',
@@ -73,7 +76,7 @@ export interface WorkerApiDispatcherDependencies {
     isReady: () => boolean;
     applyRuntimeConfig: (snapshot: any, syncNow?: boolean) => number;
     getAutomation: () => any;
-    runExclusiveAutomationTask: (name: string, task: () => Promise<void>) => Promise<void>;
+    runExclusiveAutomationTask: (name: string, task: () => Promise<void>, options?: { skipGap?: boolean }) => Promise<void>;
     sendToMaster: (payload: Record<string, any>) => void;
     getDailyGiftOverview: (propagateErrors?: boolean) => Promise<any>;
     getSchedulerRegistrySnapshot: () => any;
@@ -275,6 +278,12 @@ export class WorkerApiDispatcher {
                 case 'getPetInfo':
                     result = await require('../services/pets').getPetInfo();
                     break;
+                case 'getPetPurchaseOffers':
+                    result = await require('../services/pets').getPetPurchaseOffers();
+                    break;
+                case 'purchasePet':
+                    result = await require('../services/pets').purchasePet(args[0], args[1], args[2]);
+                    break;
                 case 'activateDog':
                     result = await require('../services/pets').activateDog(args[0]);
                     break;
@@ -410,6 +419,9 @@ export class WorkerApiDispatcher {
                     break;
                 case 'claimQingMeiDailySeed':
                     result = await require('../services/activity-center').claimQingMeiDailySeed();
+                    break;
+                case 'purchaseQingMeiMallOffer':
+                    result = await require('../services/activity-center').purchaseQingMeiMallOffer(args[0]);
                     break;
                 case 'startQingMeiBrew':
                     result = await require('../services/activity-center').startQingMeiBrew(args[0]);
@@ -563,6 +575,15 @@ export class WorkerApiDispatcher {
                 case 'getCurrentYishuHuanfuActivity':
                     result = await require('../services/activity-center').getCurrentYishuHuanfuActivity();
                     break;
+                case 'getWinterWishActivity':
+                    result = await require('../services/activity-center').getWinterWishActivity();
+                    break;
+                case 'drawWinterWish':
+                    result = await require('../services/activity-center').drawWinterWish(args[0]);
+                    break;
+                case 'exchangeWinterWishGoods':
+                    result = await require('../services/activity-center').exchangeWinterWishGoods(args[0], args[1]);
+                    break;
                 case 'queryYishuHuanfuCatalog':
                     result = await require('../services/activity-center').queryYishuHuanfuCatalog();
                     break;
@@ -638,6 +659,37 @@ export class WorkerApiDispatcher {
                 case 'buyShopGoods':
                     result = await require('../services/skin-shop').buyShopGoods(args[0], args[1], args[2], args[3]);
                     break;
+                case 'rawProto': {
+                    // 调试抓包：在持有连接的 worker 线程裸发任意协议，返回原始回包 hex。
+                    const { sendMsgAsync } = require('../utils/network');
+                    const service = String((args && args[0]) || '');
+                    const methodName = String((args && args[1]) || '');
+                    const hex = String((args && args[2]) || '').replace(/[^0-9a-fA-F]/g, '');
+                    const timeoutMs = Math.min(Math.max(Number(args && args[3]) || 20000, 1000), 60000);
+                    if (!service || !methodName) throw new Error('rawProto: 缺少 service/method');
+                    const body = Buffer.from(hex, 'hex');
+                    let reply: Buffer = Buffer.alloc(0);
+                    let serverErrorCode = 0;
+                    let serverErrorMessage = '';
+                    try {
+                        const sent = await sendMsgAsync(service, methodName, body, timeoutMs);
+                        reply = Buffer.from((sent && sent.body) || []);
+                        serverErrorCode = Number((sent && sent.meta && sent.meta.error_code) || 0);
+                    } catch (e: any) {
+                        if (e && e.name === 'GatewayError') {
+                            serverErrorCode = Number(e.code) || 0;
+                            serverErrorMessage = String(e.errorMessage || '');
+                        } else {
+                            throw e;
+                        }
+                    }
+                    result = {
+                        service, method: methodName, sentLen: body.length, sentHex: body.toString('hex'),
+                        replyLen: reply.length, replyHex: reply.toString('hex'), replyB64: reply.toString('base64'),
+                        serverErrorCode, serverErrorMessage,
+                    };
+                    break;
+                }
                 case 'getSchedulers':
                     result = d.getSchedulerRegistrySnapshot();
                     break;
@@ -649,7 +701,7 @@ export class WorkerApiDispatcher {
                     // 只读接口不进自动化互斥队列，立即执行；网络层前台班次自带保留槽位。
                     await dispatchPanelMethod();
                 } else {
-                    await d.runExclusiveAutomationTask(`api:${method}`, dispatchPanelMethod);
+                    await d.runExclusiveAutomationTask(`api:${method}`, dispatchPanelMethod, { skipGap: true });
                 }
             }
         } catch (e: any) {

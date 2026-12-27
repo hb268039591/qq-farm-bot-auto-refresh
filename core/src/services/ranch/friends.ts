@@ -8,7 +8,15 @@ const { animalDto, ranchCareer } = require('./state');
 const reservations = require('./operation-state');
 const { recordOperation } = require('../stats');
 const { getAmbientSendContext, runWithSendContext } = require('./context');
-const { getServerTimeSec, logWarn } = require('../../utils/utils');
+const { getServerTimeSec, logWarn, randomDelay } = require('../../utils/utils');
+
+/** 好友互动请求节流：避免短时间连续 RPC 挤占同一条网关心跳/业务通道。 */
+const RANCH_MOSQUITO_DELAY_MIN_MS = 350;
+const RANCH_MOSQUITO_DELAY_MAX_MS = 650;
+const RANCH_STROKE_DELAY_MIN_MS = 150;
+const RANCH_STROKE_DELAY_MAX_MS = 300;
+/** 单个 5 秒巡查切片内最多成功投放的蚊子数量，达到后让路，下个切片从断点续跑。 */
+const RANCH_MOSQUITO_MAX_PER_SLICE = 4;
 
 // 每个账号 Worker 只记住「服务端确认已经用完」的次数，按游戏日（北京时间）自然失效。
 // 这样当天不必反复查询 opTimes，也不会因为本地缓存把次数永久判死。
@@ -63,9 +71,17 @@ async function withFriendVisit(hostGid: unknown, run: (entry: any, host: string)
                 try {
                     await runWithSendContext({ check: () => null, onSent: () => {} }, () => rpc('leaveFriend', { host_gid: host }));
                 } catch (error: any) {
+                    /**
+                     * 农场与牧场共用同一条 WebSocket，好友牧场离场失败同样不能强制断线重登：
+                     * 离场请求在网关拥塞时最先超时，断线重连又会立刻堆回后台请求，形成掉线死循环。
+                     * 只标记需要刷新核对，把连接留给其它模块继续用。
+                     */
                     logWarn('牧场', `离开好友牧场失败：${error.message}`, { module: 'ranch', event: 'ranch_friend_leave' });
-                    network.invalidateGameScene('好友牧场离场未确认，需要重新登录');
-                    if (result) Object.assign(result, { sceneRestored: false, refreshRequired: true, notice: '好友牧场离场未确认，账号需重新登录；请核对操作结果' });
+                    if (result) Object.assign(result, {
+                        sceneRestored: false,
+                        refreshRequired: true,
+                        notice: '好友牧场离场未确认，请刷新页面核对操作结果',
+                    });
                 }
             }
         }
@@ -326,7 +342,14 @@ async function automateFriend(
     shouldYield: (acted: boolean) => boolean = () => false,
     onOutcome?: (outcome: any, nickname: string) => void,
     progress: FriendPatrolProgress = {},
+    pacing: { delay?: (action: string) => Promise<void>; maxMosquitoPerSlice?: number } = {},
 ): Promise<any> {
+    const delayAction = pacing.delay || ((action: string) => action === 'putMosquito'
+        ? randomDelay(RANCH_MOSQUITO_DELAY_MIN_MS, RANCH_MOSQUITO_DELAY_MAX_MS)
+        : action === 'stroke'
+            ? randomDelay(RANCH_STROKE_DELAY_MIN_MS, RANCH_STROKE_DELAY_MAX_MS)
+            : Promise.resolve());
+    const maxMosquitoPerSlice = Math.max(1, Math.floor(Number(pacing.maxMosquitoPerSlice) || RANCH_MOSQUITO_MAX_PER_SLICE));
     return visit(hostGid, async (entry, ranches, host) => {
         const results: any[] = [];
         // 昵称取牧场回包里的 basic.name；GID 只是查询线索，显示以回包为准。
@@ -407,8 +430,12 @@ async function automateFriend(
             if (pause()) return { results, times, yielded: true };
             Object.assign(times, await getInteractionTimes());
         }
+        let mosquitoPlaced = 0;
         while (pending.length) {
             const step = pending[0];
+            if (step.action === 'putMosquito' && mosquitoPlaced >= maxMosquitoPerSlice) {
+                return { results, times, yielded: true };
+            }
             const ranch = ranches.find(row => quantity(row.ranch_inst_id) === step.ranchId);
             // 每步都重新核对：好友可能已经收走产物、栏舍可能已满蚊子。
             const eligible = ranch && (step.action === 'stroke'
@@ -419,9 +446,12 @@ async function automateFriend(
                 const plan = interactionPlan(step.action, step, ranches, host, times);
                 const outcome = await act(plan, () => commitInteraction(plan, ranch));
                 if (outcome) times[step.action] = outcome.remainingTimes;
+                const paced = outcome && outcome.status === 'confirmed' && (step.action === 'putMosquito' || step.action === 'stroke');
+                if (paced) await delayAction(step.action);
                 // 回包已回填该栏舍的 hazards，直接继续放下一只，不用再拉整个牧场。
-                if (outcome && step.action === 'putMosquito' && --step.remaining > 0 && times.putMosquito > 0) {
-                    continue;
+                if (outcome && step.action === 'putMosquito') {
+                    if (outcome.status === 'confirmed') mosquitoPlaced++;
+                    if (--step.remaining > 0 && times.putMosquito > 0) continue;
                 }
             }
             pending.shift();
@@ -430,4 +460,9 @@ async function automateFriend(
     });
 }
 
-module.exports = { getFriend, withFriendVisit, prepareSteal, steal, getInteractionTimes, getInteractionQuotaResetAt, prepareInteraction, interact, automateFriend };
+module.exports = {
+    RANCH_MOSQUITO_DELAY_MIN_MS, RANCH_MOSQUITO_DELAY_MAX_MS,
+    RANCH_STROKE_DELAY_MIN_MS, RANCH_STROKE_DELAY_MAX_MS,
+    RANCH_MOSQUITO_MAX_PER_SLICE,
+    getFriend, withFriendVisit, prepareSteal, steal, getInteractionTimes, getInteractionQuotaResetAt, prepareInteraction, interact, automateFriend,
+};

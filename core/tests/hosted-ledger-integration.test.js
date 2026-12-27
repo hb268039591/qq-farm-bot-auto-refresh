@@ -28,11 +28,14 @@ test('hosted RPC attribution survives completion and gateway process never dupli
     const network = sandbox.module.exports;
     let complete;
     network.testApi.setHosted({ request: () => new Promise(resolve => { complete = resolve; }) });
-    const request = network.sendMsgAsync('gamepb.shoppb.ShopService', 'BuyGoods', Buffer.alloc(0));
+    const hint = { source: '合并版测试', action: '购买种子' };
+    const request = network.sendMsgAsync('gamepb.shoppb.ShopService', 'BuyGoods', Buffer.alloc(0), { ledgerAttribution: hint });
     assert.equal(network.testApi.attribution().pending[0].methodName, 'BuyGoods');
+    assert.equal(network.testApi.attribution().pending[0].ledgerAttribution, hint);
     complete({ body: Buffer.alloc(0) }); await request;
     const done = network.testApi.attribution();
     assert.equal(done.pending.length, 0); assert.equal(done.recent.at(-1).methodName, 'BuyGoods');
+    assert.equal(done.recent.at(-1).ledgerAttribution, hint);
     network.testApi.balance('gold', 100);
     assert.equal(writes.length, 1);
     env.FARM_GATEWAY_WORKER = '1';
