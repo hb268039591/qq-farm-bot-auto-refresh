@@ -88,7 +88,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
     const managerScheduler = createScheduler('worker_manager');
     const useThreadRuntime = runtimeMode === 'thread' && !(processRef as any).pkg && typeof WorkerThread === 'function';
 
-    const managed = Boolean(processRef.env.FARM_SESSION_SOCKET);
+    const managed = Boolean(processRef.env?.FARM_SESSION_SOCKET);
     const tracker = managed && !useThreadRuntime ? new BackendChildTracker(path.join(getRuntimePaths().runtimeDir, 'backend-children.json')) : null;
     let shuttingDown = false;
 

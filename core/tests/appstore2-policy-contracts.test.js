@@ -200,7 +200,7 @@ test('应用宝2阶段 5预检/重连契约：只按 provider 分派，旧应用
     assert.match(recovery, /if \(!shouldRefreshAfterCodeFailure\(bufferError, !!String\(record\.refreshToken \|\| ''\)\.trim\(\)\)\)/);
     assert.match(recovery, /const latest = await refreshCredentialRecord\(key, expectedGeneration, stillCurrent\);/);
     assert.match(recovery, /if \(isAppstore2Record\(record\)\) \{[\s\S]{0,300}runAppstore2CodeRefresh\(/);
-    assert.match(recovery, /if \(isAppstore2Record\(record\)\) \{[\s\S]{0,260}scheduler\.clear\(keepaliveTaskName\(key\)\);/);
+    assert.match(recovery, /if \(deps\.pauseKeepaliveOnStop \|\| isAppstore2Record\(record\)\) \{[\s\S]{0,260}scheduler\.clear\(keepaliveTaskName\(key\)\);/);
     assert.match(recovery, /if \(!reloginEnabled && !isAppstore2Record\(record\)\) continue;/);
     assert.match(recovery, /shutdownRequested = true;[\s\S]{0,220}keepaliveTaskName\(id\)/);
     assert.match(recovery, /const delayMs = keepaliveDelayMs\(\{ \.\.\.record, accountId: key \}, mode\);/);
@@ -208,9 +208,11 @@ test('应用宝2阶段 5预检/重连契约：只按 provider 分派，旧应用
     assert.match(recovery, /const nearExpiry = !record\.expiresAt/);
 
     const engine = read('core/src/runtime/runtime-engine.ts');
-    assert.match(engine, /getNativeWxLoginCode: getAppstore2NativeWxLoginCode/);
-    assert.match(engine, /issueOptions\.provider === 'appstore2'/);
-    assert.match(engine, /\{ accountId: issueOptions\.accountId \}/);
-    assert.match(engine, /refreshOAuthToken: \(credential: any, refreshOptions\?: any\) => wxLogin\.refreshOAuthToken/);
-    assert.match(engine, /function shutdown\(\): void \{[\s\S]{0,120}wxRecovery\.shutdown\(\);/);
+    // 合并版通过 WxLoginService 的渠道分派签发 Code，统一取消入口委托给自动刷新器。
+    assert.match(engine, /wxLogin\.issueCode\(\{ loginBuffer, provider: options\.provider \} as any, appId, options\)/);
+    assert.match(engine, /refreshOAuthToken: \(credential: any, options: any\) => wxLogin\.refreshOAuthToken/);
+    assert.match(engine, /function shutdown\(\): void \{\s*stopAllAccounts\(\);/);
+    const refresh = read('core/src/runtime/auto-code-refresh.ts');
+    assert.match(refresh, /wxRecovery\?\.shutdown\(\)/);
+    assert.match(refresh, /currentCredential\?\.provider !== 'appstore2'/);
 });

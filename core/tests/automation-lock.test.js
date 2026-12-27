@@ -56,12 +56,15 @@ test('a delayed callback with an expired async lock context queues behind a live
         completion = ready.then(() => runExclusiveAutomationTask('late', () => events.push('late')));
     });
     let release;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
     const blocker = runExclusiveAutomationTask('live', async () => {
         events.push('live-start');
+        markStarted();
         await new Promise(resolve => { release = resolve; });
         events.push('live-end');
     });
-    await new Promise(resolve => setImmediate(resolve));
+    await started;
     trigger();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(events, ['live-start']);

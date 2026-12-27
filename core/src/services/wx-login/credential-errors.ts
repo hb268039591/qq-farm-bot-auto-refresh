@@ -62,8 +62,7 @@ function credentialResponseError(stage: string, data: any): Error & { wxStage: s
   const rawCode = source.code;
   const code = (typeof rawCode === 'number' || (typeof rawCode === 'string' && /^-?\d+$/.test(rawCode)))
     && Number.isSafeInteger(Number(rawCode)) ? Number(rawCode) : null;
-  const message = String(source.message || source.msg || source.errmsg || source.error || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
-  const reason = code === 40188 ? 'invalid scope' : message || 'credential response rejected';
+  const reason = code === 40188 ? 'invalid scope' : 'credential response rejected';
   const error = new Error(`WeChat ${stage} failed: code=${code ?? 'unknown'} ${reason}`) as Error & { wxStage: string; wxCode: number | null };
   error.wxStage = stage;
   error.wxCode = code;

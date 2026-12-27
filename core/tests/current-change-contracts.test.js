@@ -58,10 +58,13 @@ test('配置归一化、默认设置与 API 契约覆盖', () => {
     assert.match(read('core/src/controllers/admin/farm-routes.ts'), /await ctx\.provider\.startAccount/);
 });
 
-test('合并版只挂载一套自动刷新服务，设置页读写同一账号配置', () => {
+test('合并版统一重登排程并复用多渠道续期，设置页读写同一账号配置', () => {
     const runtime = read('core/src/runtime/runtime-engine.ts');
     assert.match(runtime, /createAutoCodeRefreshService/);
-    assert.doesNotMatch(runtime, /createWxKickoutRecoveryService/);
+    assert.match(runtime, /createWxKickoutRecoveryService/);
+    assert.match(runtime, /scheduleAutoRelogin: autoCodeRefresh\.scheduleRelogin/);
+    assert.match(runtime, /credentialStore: wxCredentialStore, wxRecovery/);
+    assert.doesNotMatch(runtime, /wxRecovery\.onTerminalEvent|wxRecovery\.rescheduleAll/);
     const card = read('web/src/components/settings/WxAutoRefreshCard.vue');
     assert.match(card, /api\.post\('\/api\/settings\/save'/);
     assert.match(card, /x-account-id/);
